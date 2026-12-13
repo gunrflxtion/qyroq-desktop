@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Qyroq
+Comment=Native AI workspace for Linux
+Comment[id]=Ruang kerja AI native untuk Linux
+Exec=qyroq
+Icon=io.qyroq.Desktop
+Terminal=false
+Categories=Development;
+Keywords=AI;Agent;Automation;Rust;
+StartupNotify=true
+StartupWMClass=io.qyroq.Desktop
+

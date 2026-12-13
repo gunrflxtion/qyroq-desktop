@@ -1,0 +1,13 @@
+/target/
+/.cache/
+/dist/
+/output/
+*.db
+*.db-shm
+*.db-wal
+.env
+__pycache__/
+*.pyc
+
+
+/tmp/

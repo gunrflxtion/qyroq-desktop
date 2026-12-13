@@ -1,0 +1,362 @@
+use crate::{Message, Result};
+use rusqlite::{Connection, params};
+use std::path::{Path, PathBuf};
+
+pub struct Store(pub(crate) Connection);
+
+#[derive(Debug)]
+#[derive(Clone)]
+pub struct Session {
+    pub id: i64,
+    pub title: String,
+    pub profile_id: Option<u64>,
+}
+
+pub fn data_path() -> Result<PathBuf> {
+    let base = if let Some(value) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(value);
+        if !path.is_absolute() {
+            return Err("XDG_DATA_HOME harus berupa path absolut".into());
+        }
+        path
+    } else {
+        PathBuf::from(std::env::var_os("HOME").ok_or("HOME tidak tersedia")?).join(".local/share")
+    };
+    Ok(base.join("qyroq/qyroq.db"))
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        let connection = Connection::open(path)?;
+        let version: u32 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if matches!(version, 1 | 2) {
+            let directory = path
+                .parent()
+                .ok_or("Direktori data tidak tersedia")?
+                .join("backups");
+            std::fs::create_dir_all(&directory)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
+            }
+            let backup = directory.join(format!(
+                "qyroq-v{version}-{}.db",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_nanos()
+            ));
+            connection.execute("VACUUM INTO ?", [backup.to_string_lossy().as_ref()])?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(backup, std::fs::Permissions::from_mode(0o600))?;
+            }
+        }
+        let store = Self::initialize(connection)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(store)
+    }
+
+    fn initialize(connection: Connection) -> Result<Self> {
+        connection.busy_timeout(std::time::Duration::from_secs(2))?;
+        let version: u32 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version > 4 {
+            return Err("Database berasal dari versi Qyroq yang lebih baru".into());
+        }
+        connection.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             PRAGMA journal_mode=WAL;
+             CREATE TABLE IF NOT EXISTS sessions (
+               id INTEGER PRIMARY KEY, title TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT (unixepoch())
+             );
+             CREATE TABLE IF NOT EXISTS messages (
+               id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL REFERENCES sessions(id),
+               role TEXT NOT NULL, content TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS messages_session ON messages(session_id, id);
+             CREATE TABLE IF NOT EXISTS runs (
+               id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL REFERENCES sessions(id),
+               state TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '',
+               input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+               created_at INTEGER NOT NULL DEFAULT (unixepoch())
+             );
+             CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS run_owners(run_id INTEGER PRIMARY KEY REFERENCES runs(id), pid INTEGER NOT NULL, identity TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS run_workspaces(run_id INTEGER PRIMARY KEY REFERENCES runs(id),scope TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS actions(id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL REFERENCES runs(id), tool TEXT NOT NULL, arguments TEXT NOT NULL, state TEXT NOT NULL, output TEXT NOT NULL DEFAULT '', created_at INTEGER DEFAULT (unixepoch()));
+             CREATE TABLE IF NOT EXISTS backups(action_id INTEGER PRIMARY KEY REFERENCES actions(id), path TEXT NOT NULL, content BLOB, written_hash TEXT NOT NULL DEFAULT '');
+             CREATE TABLE IF NOT EXISTS usage(run_id INTEGER NOT NULL REFERENCES runs(id), input_tokens INTEGER, output_tokens INTEGER, reserved_microusd INTEGER NOT NULL, actual_microusd INTEGER, role TEXT NOT NULL);
+             CREATE VIRTUAL TABLE IF NOT EXISTS memory USING fts5(scope UNINDEXED, content);
+             CREATE TABLE IF NOT EXISTS workflows(id INTEGER PRIMARY KEY, name TEXT NOT NULL, workspace TEXT NOT NULL, spec TEXT NOT NULL, approved INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS schedules(workflow_id INTEGER PRIMARY KEY REFERENCES workflows(id), calendar TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS workflow_locks(workflow_id INTEGER PRIMARY KEY REFERENCES workflows(id),pid INTEGER NOT NULL,identity TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS actions_run ON actions(run_id,id);
+             CREATE INDEX IF NOT EXISTS usage_run ON usage(run_id);",
+        )?;
+        if version < 4 {
+            connection.execute("ALTER TABLE sessions ADD COLUMN profile_id INTEGER", [])?;
+        }
+        connection.execute("PRAGMA user_version=4", [])?;
+        Ok(Self(connection))
+    }
+
+    pub fn recover(&self) -> Result<usize> {
+        let rows = self.0.prepare("SELECT runs.id,run_owners.pid,run_owners.identity FROM runs LEFT JOIN run_owners ON run_id=runs.id WHERE state='running'")?
+            .query_map([], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,Option<u32>>(1)?, r.get::<_,Option<String>>(2)?)))?.collect::<std::result::Result<Vec<_>,_>>()?;
+        let mut count = 0;
+        for (id, pid, identity) in rows {
+            if pid.zip(identity).is_some_and(|(pid, identity)| {
+                crate::persistence::process_identity(pid).is_some_and(|current| current == identity)
+            }) {
+                continue;
+            }
+            self.0.execute("UPDATE runs SET state='interrupted',detail='Proses terputus; tinjau jurnal dan checkpoint sebelum melanjutkan.' WHERE id=?", [id])?;
+            self.0.execute(
+                "UPDATE actions SET state='uncertain' WHERE run_id=? AND state='started'",
+                [id],
+            )?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    pub fn sessions(&self) -> Result<Vec<Session>> {
+        let mut statement = self
+            .0
+            .prepare("SELECT id, title, profile_id FROM sessions ORDER BY id DESC")?;
+        let rows = statement.query_map([], |row| {
+            Ok(Session {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                profile_id: row.get::<_, Option<i64>>(2)?.map(|id| id as u64),
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn create_session(&self) -> Result<i64> {
+        self.0
+            .execute("INSERT INTO sessions(title) VALUES ('New Agent')", [])?;
+        let id = self.0.last_insert_rowid();
+        self.0.execute(
+            "UPDATE sessions SET title=? WHERE id=?",
+            params![format!("Agent {id}"), id],
+        )?;
+        Ok(id)
+    }
+
+    pub fn rename_session(&self, id: i64, title: &str) -> Result<()> {
+        self.0
+            .execute("UPDATE sessions SET title=? WHERE id=?", params![title, id])?;
+        Ok(())
+    }
+
+    pub fn set_session_profile(&self, id: i64, profile: Option<u64>) -> Result<()> {
+        self.0.execute(
+            "UPDATE sessions SET profile_id=? WHERE id=?",
+            params![profile.map(|p| p as i64), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_session(&self, id: i64) -> Result<()> {
+        let transaction = self.0.unchecked_transaction()?;
+        transaction.execute(
+            "DELETE FROM backups WHERE action_id IN (SELECT id FROM actions WHERE run_id IN (SELECT id FROM runs WHERE session_id=?))",
+            [id],
+        )?;
+        transaction.execute(
+            "DELETE FROM actions WHERE run_id IN (SELECT id FROM runs WHERE session_id=?)",
+            [id],
+        )?;
+        transaction.execute(
+            "DELETE FROM usage WHERE run_id IN (SELECT id FROM runs WHERE session_id=?)",
+            [id],
+        )?;
+        transaction.execute(
+            "DELETE FROM run_owners WHERE run_id IN (SELECT id FROM runs WHERE session_id=?)",
+            [id],
+        )?;
+        transaction.execute(
+            "DELETE FROM run_workspaces WHERE run_id IN (SELECT id FROM runs WHERE session_id=?)",
+            [id],
+        )?;
+        transaction.execute("DELETE FROM runs WHERE session_id=?", [id])?;
+        transaction.execute("DELETE FROM messages WHERE session_id=?", [id])?;
+        transaction.execute("DELETE FROM sessions WHERE id=?", [id])?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn messages(&self, session: i64) -> Result<Vec<Message>> {
+        let mut statement = self
+            .0
+            .prepare("SELECT role, content FROM messages WHERE session_id=? ORDER BY id")?;
+        let rows = statement.query_map([session], |row| {
+            Ok(Message {
+                role: row.get(0)?,
+                content: row.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn begin_run(&self, session: i64, prompt: &str) -> Result<i64> {
+        let transaction = self.0.unchecked_transaction()?;
+        let title: String = prompt.chars().take(42).collect();
+        transaction.execute(
+            "UPDATE sessions SET title=? WHERE id=? AND title IN ('Sesi baru','New chat')",
+            params![title, session],
+        )?;
+        transaction.execute(
+            "INSERT INTO messages(session_id,role,content) VALUES (?,'user',?)",
+            params![session, prompt],
+        )?;
+        transaction.execute(
+            "INSERT INTO runs(session_id,state) VALUES (?,'running')",
+            [session],
+        )?;
+        let id = transaction.last_insert_rowid();
+        transaction.execute(
+            "INSERT INTO run_owners VALUES (?,?,?)",
+            params![
+                id,
+                std::process::id(),
+                crate::persistence::process_identity(std::process::id()).unwrap_or_default()
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(id)
+    }
+
+    pub fn complete_run(&self, run: i64, reply: &crate::provider::Reply) -> Result<()> {
+        let transaction = self.0.unchecked_transaction()?;
+        let session: i64 = transaction.query_row(
+            "SELECT session_id FROM runs WHERE id=? AND state='running'",
+            [run],
+            |r| r.get(0),
+        )?;
+        transaction.execute(
+            "INSERT INTO messages(session_id,role,content) VALUES (?,'assistant',?)",
+            params![session, reply.content],
+        )?;
+        transaction.execute(
+            "UPDATE runs SET state='completed',input_tokens=?,output_tokens=? WHERE id=?",
+            params![reply.input_tokens, reply.output_tokens, run],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn fail_run(&self, run: i64, cancelled: bool, detail: &str) -> Result<()> {
+        self.0.execute(
+            "UPDATE runs SET state=?,detail=? WHERE id=? AND state='running'",
+            params![if cancelled { "cancelled" } else { "failed" }, detail, run],
+        )?;
+        Ok(())
+    }
+
+    pub fn status(&self, session: i64) -> Result<String> {
+        use rusqlite::OptionalExtension;
+        Ok(self.0.query_row("SELECT state || CASE WHEN detail='' THEN '' ELSE ': ' || detail END FROM runs WHERE session_id=? ORDER BY id DESC LIMIT 1", [session], |r| r.get(0)).optional()?.unwrap_or_else(|| "Siap · belum ada tugas".into()))
+    }
+
+    pub fn setting(&self, key: &str, default: &str) -> Result<String> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .0
+            .query_row("SELECT value FROM settings WHERE key=?", [key], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .unwrap_or_else(|| default.into()))
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.0.execute("INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key, value])?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_is_atomic_and_recovers_without_replaying() {
+        let store = Store::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let session = store.create_session().unwrap();
+        let run = store.begin_run(session, "uji checkpoint").unwrap();
+        assert_eq!(store.recover().unwrap(), 0);
+        store
+            .0
+            .execute("DELETE FROM run_owners WHERE run_id=?", [run])
+            .unwrap();
+        assert_eq!(store.recover().unwrap(), 1);
+        assert!(store.status(session).unwrap().starts_with("interrupted"));
+        let reply = crate::provider::Reply {
+            content: "hasil".into(),
+            input_tokens: 2,
+            output_tokens: 3,
+            metered: true,
+        };
+        assert!(store.complete_run(run, &reply).is_err());
+        assert_eq!(store.messages(session).unwrap().len(), 1);
+        let run = store.begin_run(session, "lanjutkan").unwrap();
+        store.complete_run(run, &reply).unwrap();
+        assert!(store.complete_run(run, &reply).is_err());
+        assert_eq!(store.messages(session).unwrap().len(), 3);
+        assert_eq!(store.recover().unwrap(), 0);
+    }
+
+    #[test]
+    fn delete_session_removes_messages_runs_and_session() {
+        let store = Store::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        let first = store.create_session().unwrap();
+        let second = store.create_session().unwrap();
+        let run = store.begin_run(first, "uji hapus").unwrap();
+        let reply = crate::provider::Reply {
+            content: "hasil".into(),
+            input_tokens: 1,
+            output_tokens: 1,
+            metered: false,
+        };
+        store.complete_run(run, &reply).unwrap();
+        assert_eq!(store.messages(first).unwrap().len(), 2);
+        store.delete_session(first).unwrap();
+        let remaining = store.sessions().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, second);
+        assert!(store.messages(first).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sessions_and_settings_persist() {
+        let path = std::env::temp_dir().join(format!("qyroq-test-{}/state.db", std::process::id()));
+        {
+            let store = Store::open(&path).unwrap();
+            let session = store.create_session().unwrap();
+            store.begin_run(session, "sesi tersimpan").unwrap();
+            store.set_setting("model", "qwen3:4b").unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let sessions = store.sessions().unwrap();
+        assert_eq!(sessions[0].title, format!("Agent {}", sessions[0].id));
+        assert_eq!(store.setting("model", "").unwrap(), "qwen3:4b");
+        drop(store);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+}

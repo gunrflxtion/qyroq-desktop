@@ -1,0 +1,1302 @@
+use super::*;
+use crate::{
+    icons::{self, Icon},
+    theme,
+};
+use iced::{
+    Border, Color, Element, Length, alignment,
+    widget::{
+        self, Space, button, column, container, mouse_area, pick_list, row, rule, scrollable, text,
+        text_input,
+    },
+};
+
+fn icon_button<'a>(icon: Icon, message: Message) -> iced::widget::Button<'a, Message> {
+    button(icons::view(icon))
+        .padding(7)
+        .style(theme::quiet)
+        .on_press(message)
+}
+/// Isi tombol dropdown: label di tengah tombol, chevron tetap di kanan.
+fn centered_dropdown<'a>(label: String, size: f32) -> Element<'a, Message> {
+    widget::stack![
+        container(text(label).size(size))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .align_y(alignment::Vertical::Center),
+        container(icons::view(Icon::Chevron).width(12).height(12))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(alignment::Horizontal::Right)
+            .align_y(alignment::Vertical::Center),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+/// Isi menu klik kanan pada bubble chat: salin isi dan pilih semua teks.
+fn bubble_menu_items<'a>(index: usize, raw: &str) -> Element<'a, Message> {
+    column![
+        button(text("Copy").size(12))
+            .width(Length::Fill)
+            .padding([7, 10])
+            .style(theme::quiet)
+            .on_press(Message::Copy(raw.to_owned())),
+        button(text("Select All").size(12))
+            .width(Length::Fill)
+            .padding([7, 10])
+            .style(theme::quiet)
+            .on_press(Message::BubbleEdit(index, text_editor::Action::SelectAll)),
+    ]
+    .spacing(2)
+    .padding(4)
+    .into()
+}
+fn nav<'a>(
+    icon: Icon,
+    label: &'a str,
+    active: bool,
+    message: Message,
+    compact: bool,
+) -> Element<'a, Message> {
+    let body: Element<'_, Message> = if compact {
+        icons::view(icon).into()
+    } else {
+        row![icons::view(icon), text(label).size(13)]
+            .spacing(9)
+            .align_y(alignment::Vertical::Center)
+            .into()
+    };
+    button(body)
+        .width(Length::Fill)
+        .padding([9, 10])
+        .style(if active {
+            theme::selected
+        } else if label == "New Agent" {
+            theme::outlined
+        } else {
+            theme::quiet
+        })
+        .on_press(message)
+        .into()
+}
+impl App {
+    pub(super) fn view(&self) -> Element<'_, Message> {
+        let cols = layout::columns(self.width, self.left, self.right, self.route != Route::Chat);
+        let mut panes = row![self.rail(cols.left), self.center(cols.center)]
+            .width(Length::Fill)
+            .height(Length::Fill);
+        if cols.right > 0. {
+            panes = panes.push(self.inspector());
+        }
+        let t = self.tokens();
+        let body = column![self.titlebar(), panes]
+            .width(Length::Fill)
+            .spacing(0);
+        let window = container(body)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(t.base.into()),
+                text_color: Some(t.text),
+                border: Border {
+                    radius: 12.into(),
+                    width: 1.,
+                    color: t.border,
+                },
+                ..Default::default()
+            });
+        let window = crate::frame::wrap(window);
+        if let Some(dialog) = self.dialog() {
+            widget::stack![
+                window,
+                widget::opaque(
+                    container(dialog)
+                        .center_x(Length::Fill)
+                        .center_y(Length::Fill)
+                        .style(|_| container::Style {
+                            background: Some(Color::from_rgba(0., 0., 0., 0.45).into()),
+                            ..Default::default()
+                        })
+                )
+            ]
+            .into()
+        } else {
+            window
+        }
+    }
+    fn titlebar(&self) -> Element<'_, Message> {
+        let dot = |color: Color, message| {
+            button(
+                container(Space::new().width(10).height(10)).style(move |_| container::Style {
+                    background: Some(color.into()),
+                    border: Border {
+                        radius: 10.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+            )
+            .padding(3)
+            .style(theme::quiet)
+            .on_press(message)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let controls = row![
+            dot(Color::from_rgb8(255, 95, 86), Message::Close),
+            dot(Color::from_rgb8(255, 189, 46), Message::Minimize),
+            dot(Color::from_rgb8(39, 201, 63), Message::Maximize)
+        ]
+        .spacing(3)
+        .width(92)
+        .padding([0, 10]);
+        #[cfg(target_os = "macos")]
+        let controls = Space::new().width(92);
+        let title = mouse_area(
+            container(text("QYROQ").size(13))
+                .center_x(Length::Fill)
+                .center_y(36),
+        )
+        .on_press(Message::Drag);
+        let t = self.tokens();
+        container(
+            row![controls, title, Space::new().width(92)]
+                .width(Length::Fill)
+                .align_y(alignment::Vertical::Center),
+        )
+        .height(36)
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(t.title.into()),
+            border: Border {
+                radius: iced::border::Radius {
+                    top_left: 12.,
+                    top_right: 12.,
+                    ..Default::default()
+                },
+                width: 1.,
+                color: t.border,
+            },
+            ..Default::default()
+        })
+        .into()
+    }
+    fn rail(&self, width: f32) -> Element<'_, Message> {
+        let settings = self.route != Route::Chat;
+        let compact = !settings && !self.left;
+        let mut top = column![].spacing(8);
+        if settings {
+            top = top
+                .push(nav(
+                    Icon::Back,
+                    "Settings",
+                    false,
+                    Message::Route(Route::Chat),
+                    false,
+                ))
+                .push(Space::new().height(12));
+            for (route, icon, label) in [
+                (Route::General, Icon::General, "General"),
+                (Route::Appearance, Icon::Appearance, "Appearance"),
+                (Route::Providers, Icon::Provider, "Providers"),
+            ] {
+                top = top.push(nav(
+                    icon,
+                    label,
+                    self.route == route,
+                    Message::Route(route),
+                    false,
+                ));
+            }
+        } else {
+            top = top.push(
+                container(icon_button(Icon::PanelLeft, Message::Left)).align_right(Length::Fill),
+            );
+            top = top.push(nav(
+                Icon::Plus,
+                "New Agent",
+                false,
+                Message::NewAgent,
+                compact,
+            ));
+            if !compact {
+                top = top.push(
+                    row![icons::view(Icon::Agents), text("Agents").size(11)]
+                        .spacing(6)
+                        .align_y(alignment::Vertical::Center),
+                );
+                let mut list = column![].spacing(4);
+                for agent in &self.agents {
+                    if self.renaming == Some(agent.id) {
+                        list = list.push(
+                            row![
+                                text_input("Agent name", &self.rename_text)
+                                    .on_input(Message::RenameText)
+                                    .on_submit(Message::RenameCommit)
+                                    .padding([9, 10])
+                                    .size(13)
+                                    .width(Length::Fill)
+                                    .style(theme::input),
+                                button(text("×").size(14))
+                                    .padding([9, 6])
+                                    .style(theme::quiet)
+                                    .on_press(Message::RenameCancel),
+                            ]
+                            .spacing(4)
+                            .align_y(alignment::Vertical::Center),
+                        );
+                    } else {
+                        let active = agent.id == self.session;
+                        let mut inner = row![
+                            button(text(agent.title.clone()).size(13))
+                                .width(Length::Fill)
+                                .padding([9, 10])
+                                .style(if active {
+                                    theme::selected
+                                } else {
+                                    theme::quiet
+                                })
+                                .on_press(Message::SelectAgent(agent.id)),
+                        ]
+                        .spacing(4)
+                        .align_y(alignment::Vertical::Center);
+                        // Tombol hapus hanya muncul saat kursor di atas baris,
+                        // supaya daftar tetap bersih.
+                        if self.hovered_agent == Some(agent.id) {
+                            inner = inner.push(
+                                button(text("×").size(14))
+                                    .padding([9, 6])
+                                    .style(theme::quiet)
+                                    .on_press(Message::DeleteAgent(agent.id)),
+                            );
+                        }
+                        let row = container(
+                            mouse_area(inner)
+                                .on_enter(Message::AgentHover(Some(agent.id)))
+                                .on_exit(Message::AgentHover(None))
+                                .on_right_press(Message::AgentMenu(Some(agent.id))),
+                        )
+                        .width(Length::Fill);
+                        list = list.push(row);
+                        if self.agent_menu == Some(agent.id) {
+                            list = list.push(
+                                container(
+                                    column![
+                                        button(text("Rename").size(12))
+                                            .width(Length::Fill)
+                                            .padding([7, 10])
+                                            .style(theme::quiet)
+                                            .on_press(Message::RenameAgent(agent.id)),
+                                        button(text("Delete").size(12))
+                                            .width(Length::Fill)
+                                            .padding([7, 10])
+                                            .style(theme::quiet)
+                                            .on_press(Message::DeleteAgent(agent.id)),
+                                    ]
+                                    .spacing(2),
+                                )
+                                .padding(4)
+                                .style(theme::panel),
+                            );
+                        }
+                    }
+                }
+                top = top.push(scrollable(list).height(Length::Fill).width(Length::Fill));
+            }
+        }
+        let t = self.tokens();
+        let status_color = if self.busy {
+            Color::from_rgb8(210, 153, 34)
+        } else if self.connected {
+            Color::from_rgb8(63, 185, 80)
+        } else {
+            t.muted
+        };
+        let footer: Element<'_, Message> = if compact {
+            container(text("●").size(10).color(status_color))
+                .center_x(Length::Fill)
+                .into()
+        } else {
+            row![
+                text("●").size(9).color(status_color),
+                text(if self.busy {
+                    "Agent busy"
+                } else {
+                    "Agent idle"
+                })
+                .size(10),
+                text(if self.connected {
+                    "· Connected"
+                } else {
+                    "· Not connected"
+                })
+                .size(10)
+                .color(t.muted)
+            ]
+            .spacing(4)
+            .into()
+        };
+        let bottom = column![
+            rule::horizontal(1),
+            container(nav(
+                Icon::Settings,
+                "Settings",
+                settings,
+                Message::Route(Route::General),
+                compact
+            ))
+            .padding(if compact { 8 } else { 14 }),
+            rule::horizontal(1),
+            container(footer).padding(if compact { 8 } else { 12 }),
+        ];
+        container(column![
+            container(top).padding(if compact { 8 } else { 14 }),
+            Space::new().height(Length::Fill),
+            bottom
+        ])
+        .width(width)
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(t.sidebar.into()),
+            border: Border {
+                color: t.border,
+                width: 1.,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .into()
+    }
+    fn center(&self, width: f32) -> Element<'_, Message> {
+        let content = if self.route == Route::Chat {
+            self.chat()
+        } else {
+            self.settings()
+        };
+        let t = self.tokens();
+        container(content)
+            .width(width)
+            .height(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(t.canvas.into()),
+                ..Default::default()
+            })
+            .into()
+    }
+    fn chat(&self) -> Element<'_, Message> {
+        let t = self.tokens();
+        let top = row![
+            Space::new().width(Length::Fill),
+            if !self.right {
+                icon_button(Icon::PanelRight, Message::Right)
+            } else {
+                button(Space::new().width(17).height(17)).style(theme::quiet)
+            }
+        ]
+        .padding([5, 14]);
+        let mut feed = column![]
+            .spacing(18)
+            .width(Length::Fill)
+            .max_width(760)
+            .padding([18, 4]);
+        for (index, bubble) in self.bubbles.iter().enumerate() {
+            if bubble.role == "user" {
+                let body = widget::text_editor(&bubble.editor)
+                    .on_action(move |action| Message::BubbleEdit(index, action))
+                    .height(Length::Shrink)
+                    .size(13)
+                    .padding(0)
+                    .style(theme::editor);
+                let copy = button(icons::view(Icon::Copy).width(14).height(14))
+                    .padding([2, 6])
+                    .style(theme::quiet)
+                    .on_press(Message::Copy(bubble.raw.clone()));
+                let bubble_body = column![
+                    container(
+                        container(body)
+                            .padding([12, 16])
+                            .max_width(
+                                ((self.width
+                                    - if self.left { 220. } else { 52. }
+                                    - if self.right { 260. } else { 0. })
+                                .min(760.)
+                                    * 0.65)
+                                    .max(220.),
+                            )
+                            .style(theme::panel),
+                    )
+                    .align_right(Length::Fill),
+                    row![Space::new().width(Length::Fill), copy],
+                ]
+                .spacing(4);
+                feed = feed.push(
+                    container(
+                        mouse_area(bubble_body)
+                            .on_right_press(Message::BubbleMenu(Some(index))),
+                    )
+                    .width(Length::Fill),
+                );
+                if self.bubble_menu == Some(index) {
+                    feed = feed.push(
+                        row![
+                            Space::new().width(Length::Fill),
+                            container(bubble_menu_items(index, &bubble.raw))
+                                .width(160)
+                                .style(theme::panel),
+                        ]
+                        .align_y(alignment::Vertical::Center),
+                    );
+                }
+            } else {
+                let mut card = column![].spacing(12);
+                if !bubble.reasoning.is_empty() {
+                    card = card.push(
+                        button(
+                            text(if bubble.expanded {
+                                "⌄ Reasoning"
+                            } else {
+                                "› Reasoning"
+                            })
+                            .size(12),
+                        )
+                        .style(theme::quiet)
+                        .on_press(Message::Reasoning(index)),
+                    );
+                    if bubble.expanded {
+                        card = card.push(
+                            container(text(&bubble.reasoning).size(12).color(t.secondary))
+                                .padding(12)
+                                .style(move |_| container::Style {
+                                    background: Some(t.inset.into()),
+                                    ..Default::default()
+                                }),
+                        );
+                    }
+                }
+                card = card.push(
+                    widget::text_editor(&bubble.editor)
+                        .on_action(move |action| Message::BubbleEdit(index, action))
+                        .height(Length::Shrink)
+                        .size(13)
+                        .padding(0)
+                        .style(theme::editor),
+                );
+                if index == self.bubbles.len() - 1 && !self.actions.is_empty() {
+                    let mut actions = row![
+                        button("View Diff")
+                            .style(theme::quiet)
+                            .on_press(Message::Diff)
+                    ]
+                    .spacing(6);
+                    {
+                        actions = actions.push(
+                            button("Run Integration Tests")
+                                .style(theme::quiet)
+                                .on_press(Message::Tests),
+                        );
+                    }
+                    card = card
+                        .push(actions)
+                        .push(text("Agent status: Finished").size(10).color(t.muted));
+                }
+                let copy = button(icons::view(Icon::Copy).width(14).height(14))
+                    .padding([2, 6])
+                    .style(theme::quiet)
+                    .on_press(Message::Copy(bubble.raw.clone()));
+                let bubble_body = column![
+                    container(card)
+                        .padding([16, 20])
+                        .width(Length::Fill)
+                        .style(theme::panel),
+                    row![Space::new().width(Length::Fill), copy],
+                ]
+                .spacing(4);
+                feed = feed.push(
+                    container(
+                        mouse_area(bubble_body)
+                            .on_right_press(Message::BubbleMenu(Some(index))),
+                    )
+                    .width(Length::Fill),
+                );
+                if self.bubble_menu == Some(index) {
+                    feed = feed.push(
+                        container(bubble_menu_items(index, &bubble.raw))
+                            .width(160)
+                            .style(theme::panel),
+                    );
+                }
+            }
+        }
+        if self.busy {
+            let body: Element<'_, Message> = if self.live.is_empty() {
+                text("Agent is working…").color(t.muted).into()
+            } else {
+                markdown::view(
+                    self.live_markdown.items(),
+                    markdown::Settings::with_text_size(13, self.theme()),
+                )
+                .map(Message::Link)
+            };
+            feed = feed.push(
+                container(body)
+                    .padding([16, 20])
+                    .width(Length::Fill)
+                    .style(theme::panel),
+            );
+        }
+        if !self.busy
+            && !self.saving
+            && !self.testing
+            && !matches!(
+                self.status.as_str(),
+                "Ready" | "Completed" | "Settings saved" | "Provider selected"
+            )
+            && !self.status.starts_with("Connected")
+        {
+            feed = feed.push(
+                container(
+                    text(&self.status)
+                        .size(12)
+                        .color(Color::from_rgb8(248, 81, 73)),
+                )
+                .padding(12)
+                .style(theme::panel),
+            );
+        }
+        let feed = scrollable(container(feed).center_x(Length::Fill))
+            .id("chat-feed")
+            .height(Length::Fill);
+        let composer = self.composer();
+        column![
+            top,
+            feed,
+            container(composer).padding([14, 22]).center_x(Length::Fill)
+        ]
+        .height(Length::Fill)
+        .into()
+    }
+    fn composer(&self) -> Element<'_, Message> {
+        let input = widget::text_editor(&self.editor)
+            .placeholder("Ask anything...")
+            .on_action(Message::Editor)
+            .key_binding(|key| {
+                if key.key == iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter)
+                    && (key.modifiers.is_empty() || key.modifiers.command())
+                {
+                    Some(text_editor::Binding::Custom(Message::Send))
+                } else {
+                    text_editor::Binding::from_key_press(key)
+                }
+            })
+            .height(44)
+            .size(14)
+            .padding(2)
+            .style(theme::editor);
+        let center = layout::columns(self.width, self.left, self.right, false).center;
+        let project = self
+            .workspace
+            .file_name()
+            .and_then(|p| p.to_str())
+            .unwrap_or("Default Project");
+        let name = project
+            .chars()
+            .take(if center < 600. { 7 } else { 18 })
+            .collect::<String>();
+        let available = (center - 44.).min(760.) - 24.;
+        let compact_scale = ((available - 104.) / 310.).clamp(0., 1.);
+        let access_width = (90. * compact_scale).floor();
+        let choice_width = (110. * compact_scale).floor();
+        let toolbar = row![
+            icon_button(Icon::Attach, Message::Attach)
+                .padding(3)
+                .width(24)
+                .height(24),
+            crate::popover::access(
+                button(centered_dropdown(
+                    self.access_mode.to_string(),
+                    if self.access_mode == AccessMode::Ask {
+                        9.
+                    } else {
+                        10.
+                    },
+                ))
+                .padding([3, 6])
+                .width(access_width)
+                .height(24)
+                .style(theme::outlined)
+                .on_press(Message::AccessMenu(!self.access_popup)),
+                self.access_popup.then(|| self.access_menu())
+            ),
+            crate::popover::access(
+                widget::toggler(
+                    matches!(
+                        self.hybrid,
+                        HybridState::On { .. } | HybridState::Preparing
+                    ),
+                )
+                .label("Hybrid")
+                .size(14)
+                .text_size(10)
+                .width(access_width)
+                .on_toggle(Message::HybridSwitch),
+                self.hybrid_popup.then(|| self.hybrid_menu())
+            ),
+            button(centered_dropdown(name, 10.))
+                .padding([3, 6])
+                .width(choice_width)
+                .height(24)
+                .style(theme::outlined)
+                .on_press(Message::PickProject),
+            Space::new().width(Length::Fill),
+            crate::popover::model(
+                button(centered_dropdown(
+                    if self.model.is_empty() {
+                        "Select model".to_string()
+                    } else {
+                        self.model.clone()
+                    },
+                    10.,
+                ))
+                .padding([3, 6])
+                .width(choice_width)
+                .height(24)
+                .style(theme::outlined)
+                .on_press(Message::ModelMenu(!self.model_popup)),
+                self.model_popup.then(|| self.model_menu())
+            ),
+            button(if self.busy { "Stop" } else { "Send" })
+                .width(44)
+                .height(24)
+                .padding([3, 6])
+                .style(theme::send)
+                .on_press(if self.busy {
+                    Message::Stop
+                } else {
+                    Message::Send
+                })
+        ]
+        .spacing(6)
+        .align_y(alignment::Vertical::Center);
+        let mut body = column![input].spacing(8);
+        if !self.attachments.is_empty() {
+            let mut files = row![].spacing(5);
+            for (index, path) in self.attachments.iter().enumerate() {
+                files = files.push(
+                    button(
+                        text(format!(
+                            "{} ×",
+                            path.file_name().unwrap_or_default().to_string_lossy()
+                        ))
+                        .size(10),
+                    )
+                    .style(theme::quiet)
+                    .on_press(Message::RemoveAttachment(index)),
+                );
+            }
+            body = body.push(files);
+        }
+        container(body.push(toolbar))
+            .padding(12)
+            .max_width(760)
+            .width(Length::Fill)
+            .style(theme::panel)
+            .into()
+    }
+    fn model_menu(&self) -> Element<'_, Message> {
+        let t = self.tokens();
+        let mut items = column![].spacing(2);
+        if self.model_choices.is_empty() {
+            items = items.push(
+                text("Configure a provider in Settings")
+                    .size(11)
+                    .color(t.muted),
+            );
+        }
+        for choice in &self.model_choices {
+            let selected = Some(choice.profile) == self.profile_id && choice.model == self.model;
+            let mut label =
+                column![text(choice.model.chars().take(34).collect::<String>()).size(12)]
+                    .spacing(3);
+            if self
+                .model_choices
+                .iter()
+                .any(|other| other.profile != choice.profile && other.model == choice.model)
+                && let Some(profile) = self.profiles.iter().find(|p| p.id == choice.profile)
+            {
+                label = label.push(text(&profile.endpoint).size(10).color(t.muted));
+            }
+            items = items.push(
+                button(
+                    row![
+                        label,
+                        Space::new().width(Length::Fill),
+                        text(if selected { "✓" } else { "" })
+                            .size(12)
+                            .color(t.accent)
+                    ]
+                    .spacing(8),
+                )
+                .padding([7, 8])
+                .width(Length::Fill)
+                .style(if selected {
+                    theme::outlined
+                } else {
+                    theme::quiet
+                })
+                .on_press_maybe((!self.busy).then(|| Message::ChooseModel(choice.clone()))),
+            );
+        }
+        let supported = qyroq_core::provider::effort_supported(&self.config());
+        let mut levels = row![].spacing(3);
+        for level in [Level::Low, Level::High, Level::Max] {
+            levels = levels.push(
+                button(text(level.to_string()).size(11))
+                    .width(Length::Fill)
+                    .padding([5, 8])
+                    .style(if self.level == level {
+                        theme::primary
+                    } else {
+                        theme::quiet
+                    })
+                    .on_press_maybe((supported && !self.busy).then_some(Message::Level(level))),
+            );
+        }
+        container(
+            column![
+                container(scrollable(items).height(Length::Shrink)).max_height(220),
+                rule::horizontal(1),
+                text("Reasoning Effort").size(10).color(t.muted),
+                levels
+            ]
+            .spacing(8),
+        )
+        .padding(8)
+        .width(248)
+        .style(move |_| {
+            let mut s = theme::panel(&self.theme());
+            let mut color = t.card;
+            color.a = 0.96;
+            s.background = Some(color.into());
+            s.shadow = iced::Shadow {
+                color: Color::from_rgba(0., 0., 0., 0.3),
+                offset: iced::Vector::new(0., 3.),
+                blur_radius: 14.,
+            };
+            s
+        })
+        .into()
+    }
+    fn access_menu(&self) -> Element<'_, Message> {
+        let mut choices = column![].spacing(2);
+        for mode in [AccessMode::Full, AccessMode::Ask, AccessMode::ReadOnly] {
+            choices = choices.push(
+                button(row![
+                    text(mode.to_string()).size(11),
+                    Space::new().width(Length::Fill),
+                    text(if mode == self.access_mode { "✓" } else { "" }).size(11)
+                ])
+                .padding([7, 8])
+                .width(Length::Fill)
+                .style(if mode == self.access_mode {
+                    theme::outlined
+                } else {
+                    theme::quiet
+                })
+                .on_press_maybe((!self.busy).then_some(Message::Access(mode))),
+            );
+        }
+        container(choices)
+            .padding(6)
+            .width(160)
+            .style(|theme| {
+                let mut s = theme::panel(theme);
+                let mut color = self.tokens().card;
+                color.a = 0.96;
+                s.background = Some(color.into());
+                s
+            })
+            .into()
+    }
+    fn hybrid_menu(&self) -> Element<'_, Message> {
+        let t = self.tokens();
+        let mut col = column![].spacing(8);
+        match &self.hybrid {
+            HybridState::On { account, project, .. } => {
+                col = col.push(text(format!("Hybrid aktif · {account}")).size(12));
+                col = col.push(text(format!("Project: {project}")).size(11).color(t.muted));
+                col = col.push(
+                    text("Tugas medium/high dirutekan ke cloud. Geser switch Hybrid ke off untuk mematikan.")
+                        .size(11)
+                        .color(t.muted),
+                );
+            }
+            HybridState::OnCodespaces {
+                account,
+                repo,
+                codespace,
+            } => {
+                col = col.push(text(format!("Hybrid aktif · {account}")).size(12));
+                col = col.push(
+                    text(format!("Codespaces: {repo} / {codespace}"))
+                        .size(11)
+                        .color(t.muted),
+                );
+                col = col.push(
+                    text("Tugas medium/high dirutekan ke codespace. Geser switch Hybrid ke off untuk mematikan codespace.")
+                        .size(11)
+                        .color(t.muted),
+                );
+            }
+            HybridState::Preparing => {
+                col = col.push(text("Menyiapkan Cloud Hybrid…").size(12));
+                col = col.push(
+                    text(if self.hybrid_cloud == "codespaces" {
+                        "Membuat / menyalakan codespace…"
+                    } else {
+                        "Login Google diminta lewat pop-up browser."
+                    })
+                    .size(11)
+                    .color(t.muted),
+                );
+            }
+            HybridState::Failed(error) => {
+                col = col.push(
+                    text(format!("Gagal: {error}"))
+                        .size(12)
+                        .color(Color::from_rgb8(248, 81, 73)),
+                );
+                col = col.push(self.cloud_picker());
+                col = col.push(self.hybrid_connect_form());
+            }
+            HybridState::Off => {
+                col = col.push(text("Cloud Hybrid mati").size(12));
+                col = col.push(
+                    text("Tugas medium/high jalan lokal.")
+                        .size(11)
+                        .color(t.muted),
+                );
+                col = col.push(self.cloud_picker());
+                col = col.push(self.hybrid_connect_form());
+            }
+        }
+        container(col)
+            .padding(10)
+            .width(300)
+            .style(|theme| {
+                let mut s = theme::panel(theme);
+                let mut color = self.tokens().card;
+                color.a = 0.96;
+                s.background = Some(color.into());
+                s.shadow = iced::Shadow {
+                    color: Color::from_rgba(0., 0., 0., 0.3),
+                    offset: iced::Vector::new(0., 3.),
+                    blur_radius: 14.,
+                };
+                s
+            })
+            .into()
+    }
+    /// Pilihan mesin cloud: Cloud Shell (Google) atau GitHub Codespaces.
+    fn cloud_picker(&self) -> Element<'_, Message> {
+        let t = self.tokens();
+        column![
+            text("Cloud").size(11).color(t.muted),
+            row![
+                button(text("Cloud Shell").size(11))
+                    .padding([4, 8])
+                    .style(if self.hybrid_cloud == "shell" {
+                        theme::primary
+                    } else {
+                        theme::outlined
+                    })
+                    .on_press(Message::HybridCloud("shell".into())),
+                button(text("Codespaces").size(11))
+                    .padding([4, 8])
+                    .style(if self.hybrid_cloud == "codespaces" {
+                        theme::primary
+                    } else {
+                        theme::outlined
+                    })
+                    .on_press(Message::HybridCloud("codespaces".into())),
+            ]
+            .spacing(6),
+        ]
+        .spacing(4)
+        .into()
+    }
+    fn hybrid_connect_form(&self) -> Element<'_, Message> {
+        let t = self.tokens();
+        if self.hybrid_cloud == "codespaces" {
+            return column![
+                text("Codespaces (sekali)").size(11).color(t.muted),
+                text_input("Repo GitHub (owner/nama)", &self.hybrid_repo)
+                    .on_input(Message::HybridRepo)
+                    .padding(8)
+                    .style(theme::input),
+                text_input(
+                    "GitHub PAT (opsional bila sudah gh auth login)",
+                    &self.hybrid_github_token,
+                )
+                .secure(true)
+                .on_input(Message::HybridGithubToken)
+                .padding(8)
+                .style(theme::input),
+                button("Hubungkan Codespaces")
+                    .padding([7, 12])
+                    .style(theme::primary)
+                    .on_press_maybe(
+                        (!self.hybrid_repo.trim().is_empty())
+                            .then_some(Message::HybridConnect),
+                    ),
+                text("Codespace gratis 120 core-hours/bulan (mesin 2 core). PAT classic butuh scope repo + codespace; disimpan di Secret Service, bukan di file.")
+                    .size(10)
+                    .color(t.muted),
+            ]
+            .spacing(8)
+            .into();
+        }
+        column![
+            text("Hubungkan Google (sekali)").size(11).color(t.muted),
+            text_input("OAuth client ID", &self.hybrid_client_id)
+                .on_input(Message::HybridClientId)
+                .padding(8)
+                .style(theme::input),
+            text_input("OAuth client secret", &self.hybrid_client_secret)
+                .secure(true)
+                .on_input(Message::HybridClientSecret)
+                .padding(8)
+                .style(theme::input),
+            button("Hubungkan Google")
+                .padding([7, 12])
+                .style(theme::primary)
+                .on_press_maybe(
+                    (!self.hybrid_client_id.trim().is_empty()
+                        && !self.hybrid_client_secret.trim().is_empty())
+                    .then_some(Message::HybridConnect),
+                ),
+            text("Client ID & secret dibuat sekali di Google Cloud Console (aplikasi Desktop). Secret disimpan di Secret Service, bukan di file.")
+                .size(10)
+                .color(t.muted),
+        ]
+        .spacing(8)
+        .into()
+    }
+    fn inspector(&self) -> Element<'_, Message> {
+        let t = self.tokens();
+        let mut cards = column![].spacing(10);
+        for (icon, title, subtitle, message) in [
+            (
+                Icon::Review,
+                "Review",
+                "Review changes & diff",
+                Message::Diff,
+            ),
+            (
+                Icon::Terminal,
+                "Terminal",
+                "Open integrated shell",
+                Message::Terminal,
+            ),
+            (
+                Icon::Folder,
+                "Open File",
+                "Browse & open workspace files",
+                Message::OpenFile,
+            ),
+        ] {
+            cards = cards.push(
+                button(
+                    row![
+                        container(icons::view(icon).width(20).height(20))
+                            .padding(8)
+                            .style(theme::panel),
+                        column![text(title).size(13), text(subtitle).size(10).color(t.muted)]
+                            .spacing(5)
+                    ]
+                    .spacing(10)
+                    .align_y(alignment::Vertical::Center),
+                )
+                .width(Length::Fill)
+                .padding(12)
+                .style(theme::outlined)
+                .on_press(message),
+            );
+        }
+        container(
+            column![
+                row![
+                    Space::new().width(Length::Fill),
+                    icon_button(Icon::PanelRight, Message::Right)
+                ],
+                Space::new().height(28),
+                cards,
+                Space::new().height(Length::Fill),
+                text(if self.busy {
+                    "● Agent busy · Executing task"
+                } else {
+                    "● Agent idle · Awaiting user input"
+                })
+                .size(10)
+                .color(t.muted)
+            ]
+            .spacing(14),
+        )
+        .padding(12)
+        .width(260)
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(t.sidebar.into()),
+            border: Border {
+                color: t.border,
+                width: 1.,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .into()
+    }
+    fn settings(&self) -> Element<'_, Message> {
+        let t = self.tokens();
+        let title = match self.route {
+            Route::General => "General Settings",
+            Route::Appearance => "Appearance",
+            _ => "Providers",
+        };
+        let mut content = column![text(title).size(24), rule::horizontal(1)]
+            .spacing(25)
+            .max_width(680)
+            .width(Length::Fill);
+        match self.route {
+            Route::General => {
+                content = content.push(
+                    column![
+                        text("Language").size(13),
+                        pick_list(["English"], Some("English"), |_| Message::Route(
+                            Route::General
+                        ))
+                        .style(theme::pick_list_style)
+                        .width(220)
+                    ]
+                    .spacing(9),
+                );
+            }
+            Route::Appearance => {
+                let mut choices = row![].spacing(16);
+                for mode in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
+                    let dark = match mode {
+                        ThemeMode::System => self.system_dark,
+                        ThemeMode::Dark => true,
+                        ThemeMode::Light => false,
+                    };
+                    let preview = ThemeTokens::new(dark);
+                    let sidebar = container(
+                        column![
+                            container(Space::new().height(5)).width(35).style(move |_| {
+                                container::Style {
+                                    background: Some(preview.muted.into()),
+                                    ..Default::default()
+                                }
+                            }),
+                            container(Space::new().height(5)).width(25).style(move |_| {
+                                container::Style {
+                                    background: Some(preview.muted.into()),
+                                    ..Default::default()
+                                }
+                            })
+                        ]
+                        .spacing(8),
+                    )
+                    .width(43)
+                    .height(70)
+                    .padding(7)
+                    .style(move |_| container::Style {
+                        background: Some(preview.sidebar.into()),
+                        ..Default::default()
+                    });
+                    let surface = container(column![
+                        container(row![text("● ● ●").size(6)]).height(12),
+                        row![
+                            sidebar,
+                            container(Space::new().width(72).height(70)).style(move |_| {
+                                container::Style {
+                                    background: Some(preview.canvas.into()),
+                                    ..Default::default()
+                                }
+                            })
+                        ]
+                    ])
+                    .padding(5)
+                    .style(move |_| container::Style {
+                        background: Some(preview.base.into()),
+                        border: Border {
+                            radius: 5.into(),
+                            color: preview.border,
+                            width: 1.,
+                        },
+                        ..Default::default()
+                    });
+                    let card = column![
+                        surface,
+                        container(text(mode.to_string()).size(12)).center_x(Length::Fill)
+                    ]
+                    .spacing(10);
+                    choices = choices.push(
+                        button(card)
+                            .width(150)
+                            .padding(9)
+                            .style(if mode == self.theme_mode {
+                                theme::selected
+                            } else {
+                                theme::quiet
+                            })
+                            .on_press(Message::Theme(mode)),
+                    );
+                }
+                content = content.push(column![text("Theme").size(13), choices].spacing(12));
+            }
+            _ => {
+                let provider = pick_list(Service::ALL, Some(self.service), Message::Service)
+                    .style(theme::pick_list_style)
+                    .width(Length::Fill)
+                    .padding(10)
+                    .text_size(13);
+                let key = widget::stack![
+                    text_input("Enter API key", &self.key)
+                        .secure(!self.peek)
+                        .on_input(Message::Key)
+                        .padding(iced::Padding {
+                            top: 10.,
+                            right: 42.,
+                            bottom: 10.,
+                            left: 10.
+                        })
+                        .width(Length::Fill)
+                        .style(theme::input),
+                    container(icon_button(Icon::Eye, Message::Peek))
+                        .padding([3, 8])
+                        .align_right(Length::Fill)
+                ]
+                .width(Length::Fill);
+                let models = widget::combo_box(
+                    &self.models,
+                    "Select or enter a model",
+                    if self.model.is_empty() {
+                        None
+                    } else {
+                        Some(&self.model)
+                    },
+                    Message::Model,
+                )
+                .on_input(Message::Model)
+                .input_style(theme::input)
+                .padding(10)
+                .size(13)
+                .width(Length::Fill);
+                let actions = row![
+                    button(if self.testing {
+                        "Testing…"
+                    } else {
+                        "Test Connection"
+                    })
+                    .padding([9, 14])
+                    .style(theme::quiet)
+                    .on_press_maybe((!self.testing && !self.saving).then_some(Message::Test)),
+                    Space::new().width(Length::Fill),
+                    button(if self.saving { "Saving…" } else { "Save" })
+                        .padding([9, 20])
+                        .style(theme::primary)
+                        .on_press_maybe((!self.saving).then_some(Message::SaveNew))
+                ]
+                .align_y(alignment::Vertical::Center);
+                content = content.push(
+                    column![
+                        text("Add Provider").size(16),
+                        text("Provider"),
+                        provider,
+                        text("API Key"),
+                        key,
+                        text("Endpoints"),
+                        text_input("https://api.example.com/v1", &self.endpoint)
+                            .on_input(|value| Message::EndpointAt(0, value))
+                            .padding(10)
+                            .style(theme::input)
+                            .width(Length::Fill),
+                        text("Model"),
+                        models,
+                        actions,
+                        text(&self.status).size(12).color(t.muted)
+                    ]
+                    .spacing(12)
+                    .max_width(480),
+                );
+                let mut saved = column![text("Saved Providers").size(16)]
+                    .spacing(10)
+                    .max_width(480);
+                if self.profiles.is_empty() {
+                    saved = saved.push(text("No providers saved yet").size(12).color(t.muted));
+                }
+                for profile in &self.profiles {
+                    saved = saved.push(
+                        container(
+                            row![
+                                {
+                                    let mut info = column![
+                                        text(format!(
+                                            "{}{}",
+                                            profile.service,
+                                            if Some(profile.id) == self.profile_id {
+                                                " · Selected"
+                                            } else {
+                                                ""
+                                            }
+                                        ))
+                                        .size(13),
+                                        text(&profile.endpoint).size(11).color(t.muted),
+                                        text(&profile.model).size(11).color(t.secondary)
+                                    ]
+                                    .spacing(4)
+                                    .width(Length::Fill);
+                                    if profile.endpoints.len() > 1 {
+                                        info = info.push(
+                                            text(format!(
+                                                "+{} more endpoints",
+                                                profile.endpoints.len() - 1
+                                            ))
+                                            .size(11)
+                                            .color(t.muted),
+                                        );
+                                    }
+                                    info
+                                },
+                                button("Edit")
+                                    .padding([7, 12])
+                                    .style(theme::outlined)
+                                    .on_press_maybe(
+                                        (!self.saving && !self.busy)
+                                            .then_some(Message::EditProvider(profile.id))
+                                    ),
+                                button("Delete")
+                                    .padding([7, 12])
+                                    .style(theme::outlined)
+                                    .on_press_maybe(
+                                        (!self.saving && !self.busy)
+                                            .then_some(Message::DeleteProvider(profile.id))
+                                    )
+                            ]
+                            .spacing(12)
+                            .align_y(alignment::Vertical::Center),
+                        )
+                        .padding(12)
+                        .style(theme::panel),
+                    );
+                }
+                content = content.push(saved);
+            }
+        }
+        scrollable(container(content).padding([36, 40]))
+            .id("settings-content")
+            .height(Length::Fill)
+            .into()
+    }
+}

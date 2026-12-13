@@ -1,0 +1,28 @@
+[package]
+name = "qyroq-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "qyroq"
+path = "src/main.rs"
+
+[dependencies]
+qyroq-core.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+log = "0.4"
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tokio", "svg", "markdown", "highlighter", "x11", "wayland", "advanced-shaping", "advanced"] }
+taffy = { version = "0.16", default-features = false, features = ["std", "taffy_tree", "flexbox"] }
+dark-light = { version = "3", default-features = false, features = ["tokio"] }
+rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = "0.13"
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+window-vibrancy = "0.7"
+

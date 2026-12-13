@@ -1,0 +1,842 @@
+mod reasoning;
+use crate::{Message, Result, SYSTEM_PROMPT};
+pub use reasoning::{Effort, effort_supported};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Provider {
+    Demo,
+    Ollama,
+    OpenAi,
+    Anthropic,
+    Gemini,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub provider: Provider,
+    pub endpoint: String,
+    pub model: String,
+    pub output_limit: u32,
+}
+
+#[derive(Debug)]
+pub struct Reply {
+    pub content: String,
+    pub input_tokens: u32,
+    pub output_tokens: u32,
+    pub metered: bool,
+}
+
+impl Config {
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=32768).contains(&self.output_limit) {
+            return Err("Batas output harus 1–32768 token".into());
+        }
+        if self.provider == Provider::Demo {
+            return Ok(());
+        }
+        if self.model.trim().is_empty() {
+            return Err("Nama model belum diisi".into());
+        }
+        let url = reqwest::Url::parse(&self.endpoint).map_err(|_| "Endpoint tidak valid")?;
+        let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+        if url.scheme() != "https" && !(url.scheme() == "http" && local) {
+            return Err("Gunakan HTTPS; HTTP hanya diizinkan untuk loopback lokal".into());
+        }
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err("Endpoint tidak boleh memuat kredensial, query, atau fragmen".into());
+        }
+        Ok(())
+    }
+}
+
+pub async fn complete(config: Config, messages: Vec<Message>) -> Result<Reply> {
+    complete_with_system(config, messages, SYSTEM_PROMPT).await
+}
+
+pub async fn api_key(provider: Provider) -> Result<String> {
+    if let Ok(key) = std::env::var("QYROQ_API_KEY")
+        && !key.is_empty()
+    {
+        return Ok(key);
+    }
+    let output = tokio::process::Command::new("/usr/bin/secret-tool")
+        .args([
+            "lookup",
+            "application",
+            "io.qyroq.Desktop",
+            "provider",
+            provider.key_name(),
+        ])
+        .kill_on_drop(true)
+        .output()
+        .await;
+    if let Ok(output) = output
+        && output.status.success()
+    {
+        let key = String::from_utf8(output.stdout)?.trim().to_owned();
+        if !key.is_empty() {
+            return Ok(key);
+        }
+    }
+    Err("Kunci API tidak tersedia; simpan melalui Secret Service atau atur QYROQ_API_KEY".into())
+}
+
+impl Provider {
+    pub fn key_name(self) -> &'static str {
+        match self {
+            Self::Demo => "demo",
+            Self::Ollama => "ollama",
+            Self::OpenAi => "openai",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+        }
+    }
+}
+
+pub async fn save_key(provider: Provider, key: String) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    if key.trim().is_empty() || key.len() > 16384 {
+        return Err("Kunci tidak valid".into());
+    }
+    let mut child = tokio::process::Command::new("/usr/bin/secret-tool")
+        .args([
+            "store",
+            "--label=Qyroq API key",
+            "application",
+            "io.qyroq.Desktop",
+            "provider",
+            provider.key_name(),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| "Pasang libsecret-tools untuk menggunakan Secret Service")?;
+    child
+        .stdin
+        .take()
+        .ok_or("stdin tidak tersedia")?
+        .write_all(key.as_bytes())
+        .await?;
+    if !child.wait().await?.success() {
+        return Err("Secret Service gagal menyimpan kunci".into());
+    }
+    Ok(())
+}
+
+pub async fn complete_with_system(
+    config: Config,
+    messages: Vec<Message>,
+    system: &str,
+) -> Result<Reply> {
+    transport(config, messages, system, None, None).await
+}
+
+pub async fn stream(
+    config: Config,
+    messages: Vec<Message>,
+    events: std::sync::mpsc::Sender<crate::agent::Event>,
+) -> Result<Reply> {
+    transport(config, messages, SYSTEM_PROMPT, Some(events), None).await
+}
+
+pub async fn complete_with_effort(
+    config: Config,
+    messages: Vec<Message>,
+    system: &str,
+    effort: Option<Effort>,
+) -> Result<Reply> {
+    transport(config, messages, system, None, effort).await
+}
+
+async fn transport(
+    config: Config,
+    messages: Vec<Message>,
+    system: &str,
+    events: Option<std::sync::mpsc::Sender<crate::agent::Event>>,
+    effort: Option<Effort>,
+) -> Result<Reply> {
+    config.validate()?;
+    if config.provider == Provider::Demo {
+        return Ok(Reply {
+            content: "DEMO LOKAL · tanpa model AI\n\nTujuan telah dicatat dan checkpoint disimpan.\n\n1. Tetapkan hasil yang diharapkan.\n2. Tentukan ruang kerja dan izin yang diperlukan.\n3. Pilih Ollama atau API kompatibel OpenAI di Pengaturan untuk mendapatkan respons AI.\n\nMode Chat tidak mengeksekusi alat; pilih Agen/Tim setelah mengonfigurasi model. Rencana ini adalah contoh tetap, bukan hasil analisis AI.".into(),
+            input_tokens: 0, output_tokens: 0, metered: false,
+        });
+    }
+    let mut context = vec![Message {
+        role: "system".into(),
+        content: system.into(),
+    }];
+    context.extend(messages);
+    let ollama = config.provider == Provider::Ollama;
+    let mut payload = if config.provider == Provider::Anthropic {
+        json!({"model":config.model,"system":system,"messages":context.iter().skip(1).collect::<Vec<_>>(),"max_tokens":config.output_limit})
+    } else if config.provider == Provider::Gemini {
+        json!({"system_instruction":{"parts":[{"text":system}]},"contents":context.iter().skip(1).map(|m|json!({"role":if m.role=="assistant" {"model"} else {"user"},"parts":[{"text":m.content}]})).collect::<Vec<_>>(),"generationConfig":{"maxOutputTokens":config.output_limit}})
+    } else if ollama {
+        json!({"model":config.model,"messages":context,"stream":false,"options":{"num_predict":config.output_limit}})
+    } else {
+        json!({"model":config.model,"messages":context,"stream":false,"max_tokens":config.output_limit})
+    };
+    reasoning::apply(&config, effort, &mut payload);
+    if events.is_some() && config.provider != Provider::Gemini {
+        payload["stream"] = Value::Bool(true);
+        if config.provider == Provider::OpenAi {
+            payload["stream_options"] = json!({"include_usage":true});
+        }
+    }
+    if config.provider == Provider::OpenAi
+        && reqwest::Url::parse(&config.endpoint)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned))
+            .as_deref()
+            == Some("api.openai.com")
+    {
+        payload
+            .as_object_mut()
+            .ok_or("Payload tidak valid")?
+            .remove("max_tokens");
+        payload["max_completion_tokens"] = json!(config.output_limit);
+    }
+    let url = format!(
+        "{}/{}",
+        config.endpoint.trim_end_matches('/'),
+        if config.provider == Provider::Anthropic {
+            "messages"
+        } else if config.provider == Provider::Gemini {
+            ""
+        } else if ollama {
+            "api/chat"
+        } else {
+            "chat/completions"
+        }
+    );
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(120))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let url = if config.provider == Provider::Gemini {
+        if !config
+            .model
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err("Nama model Gemini tidak valid".into());
+        }
+        format!(
+            "{}/models/{}:{}",
+            config.endpoint.trim_end_matches('/'),
+            config.model,
+            if events.is_some() {
+                "streamGenerateContent?alt=sse"
+            } else {
+                "generateContent"
+            }
+        )
+    } else {
+        url
+    };
+    let mut request = client.post(url).json(&payload);
+    if config.provider == Provider::Anthropic {
+        request = request
+            .header("x-api-key", config_key(&config).await?)
+            .header("anthropic-version", "2026-10-21");
+    } else if config.provider == Provider::Gemini {
+        request = request.header("x-goog-api-key", config_key(&config).await?);
+    } else if config.provider == Provider::OpenAi {
+        request = request.bearer_auth(config_key(&config).await?);
+    }
+    let mut response = request.send().await.map_err(
+        |_| "Tidak dapat menghubungi penyedia; periksa endpoint, jaringan, dan layanan model",
+    )?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "Penyedia mengembalikan HTTP {}; periksa model dan kredensial",
+            response.status().as_u16()
+        )
+        .into());
+    }
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let streaming = events.is_some()
+        && (content_type.contains("event-stream") || content_type.contains("ndjson"));
+    let mut state = StreamState::default();
+    let mut event_data = String::new();
+    let mut total = 0;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "Gagal membaca respons penyedia")?
+    {
+        total += chunk.len();
+        if total > 1024 * 1024 {
+            return Err("Respons melebihi batas 1 MiB".into());
+        }
+        bytes.extend_from_slice(&chunk);
+        if streaming {
+            let mut consumed = 0;
+            while let Some(end) = bytes[consumed..].iter().position(|b| *b == b'\n') {
+                let next = consumed + end + 1;
+                let line =
+                    std::str::from_utf8(&bytes[consumed..next])?.trim_end_matches(['\n', '\r']);
+                consumed = next;
+                if content_type.contains("ndjson") {
+                    if !line.is_empty() {
+                        state.push(
+                            &serde_json::from_str(line)?,
+                            config.provider,
+                            events.as_ref(),
+                        )?;
+                    }
+                } else if let Some(data) = line.strip_prefix("data:") {
+                    event_data.push_str(data.trim_start());
+                    event_data.push('\n');
+                } else if line.is_empty() {
+                    state.event(&mut event_data, config.provider, events.as_ref())?;
+                }
+            }
+            bytes.drain(..consumed);
+        }
+    }
+    if streaming {
+        if content_type.contains("ndjson") && !bytes.is_empty() {
+            state.push(
+                &serde_json::from_slice(&bytes)?,
+                config.provider,
+                events.as_ref(),
+            )?;
+        } else {
+            if let Ok(line) = std::str::from_utf8(&bytes)
+                && let Some(data) = line.strip_prefix("data:")
+            {
+                event_data.push_str(data.trim());
+            }
+            state.event(&mut event_data, config.provider, events.as_ref())?;
+        }
+        if !state.done {
+            return Err("Stream berakhir sebelum penanda selesai; respons tidak disimpan sebagai hasil lengkap".into());
+        }
+        if state.content.trim().is_empty() {
+            return Err("Stream tidak mengembalikan teks".into());
+        }
+        return Ok(Reply {
+            content: state.content,
+            input_tokens: state.input.unwrap_or(0).min(u32::MAX as u64) as u32,
+            output_tokens: state.output.unwrap_or(0).min(u32::MAX as u64) as u32,
+            metered: state.input.is_some() && state.output.is_some(),
+        });
+    }
+    let value: Value =
+        serde_json::from_slice(&bytes).map_err(|_| "Respons penyedia bukan JSON yang valid")?;
+    if config.provider == Provider::Anthropic || config.provider == Provider::Gemini {
+        let (content, _input, _output) = if config.provider == Provider::Anthropic {
+            (
+                value
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|i| i.get("text").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default(),
+                value.pointer("/usage/input_tokens"),
+                value.pointer("/usage/output_tokens"),
+            )
+        } else {
+            (
+                value
+                    .pointer("/candidates/0/content/parts")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|i| i.get("text").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default(),
+                value.pointer("/usageMetadata/promptTokenCount"),
+                value.pointer("/usageMetadata/candidatesTokenCount"),
+            )
+        };
+        if content.trim().is_empty() {
+            return Err("Penyedia tidak mengembalikan teks".into());
+        }
+        let (input, output) = usage_counts(&value, config.provider);
+        Ok(Reply {
+            content,
+            input_tokens: input.unwrap_or(0).min(u32::MAX as u64) as u32,
+            output_tokens: output.unwrap_or(0).min(u32::MAX as u64) as u32,
+            metered: input.is_some() && output.is_some(),
+        })
+    } else {
+        parse_reply(&value, ollama)
+    }
+}
+
+#[derive(Default)]
+struct StreamState {
+    content: String,
+    input: Option<u64>,
+    output: Option<u64>,
+    done: bool,
+}
+impl StreamState {
+    fn event(
+        &mut self,
+        data: &mut String,
+        provider: Provider,
+        events: Option<&std::sync::mpsc::Sender<crate::agent::Event>>,
+    ) -> Result<()> {
+        let raw = data.trim();
+        if raw == "[DONE]" {
+            self.done = true;
+        }
+        if !raw.is_empty() && raw != "[DONE]" {
+            self.push(&serde_json::from_str(raw)?, provider, events)?;
+        }
+        data.clear();
+        Ok(())
+    }
+    fn push(
+        &mut self,
+        value: &Value,
+        provider: Provider,
+        events: Option<&std::sync::mpsc::Sender<crate::agent::Event>>,
+    ) -> Result<()> {
+        if value.get("error").is_some()
+            || value.get("type").and_then(Value::as_str) == Some("error")
+        {
+            return Err("Penyedia melaporkan error dalam stream".into());
+        }
+        self.done |= value.get("done").and_then(Value::as_bool) == Some(true)
+            || value
+                .pointer("/choices/0/finish_reason")
+                .is_some_and(|v| !v.is_null())
+            || value.get("type").and_then(Value::as_str) == Some("message_stop")
+            || value.pointer("/candidates/0/finishReason").is_some();
+        let (text, _input, _output) = match provider {
+            Provider::Ollama => (
+                value
+                    .pointer("/message/content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                value.get("prompt_eval_count"),
+                value.get("eval_count"),
+            ),
+            Provider::Anthropic => (
+                value
+                    .pointer("/delta/text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                value
+                    .pointer("/message/usage/input_tokens")
+                    .or_else(|| value.pointer("/usage/input_tokens")),
+                value.pointer("/usage/output_tokens"),
+            ),
+            Provider::Gemini => (
+                value
+                    .pointer("/candidates/0/content/parts")
+                    .and_then(Value::as_array)
+                    .map(|parts| {
+                        parts
+                            .iter()
+                            .filter_map(|p| p.get("text").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join("")
+                    })
+                    .unwrap_or_default(),
+                value.pointer("/usageMetadata/promptTokenCount"),
+                value.pointer("/usageMetadata/candidatesTokenCount"),
+            ),
+            _ => (
+                value
+                    .pointer("/choices/0/delta/content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                value.pointer("/usage/prompt_tokens"),
+                value.pointer("/usage/completion_tokens"),
+            ),
+        };
+        let (input, output) = usage_counts(value, provider);
+        if let Some(n) = input {
+            self.input = Some(n);
+        }
+        if let Some(n) = output {
+            self.output = Some(n);
+        }
+        if !text.is_empty() {
+            self.content.push_str(&text);
+            if let Some(events) = events {
+                let _ = events.send(crate::agent::Event::Delta(text));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn usage_counts(value: &Value, provider: Provider) -> (Option<u64>, Option<u64>) {
+    match provider {
+        Provider::Ollama => (
+            value.get("prompt_eval_count").and_then(Value::as_u64),
+            value.get("eval_count").and_then(Value::as_u64),
+        ),
+        Provider::Anthropic => {
+            let usage = value
+                .get("usage")
+                .or_else(|| value.pointer("/message/usage"));
+            let input = usage.and_then(|u| {
+                u.get("input_tokens").and_then(Value::as_u64).map(|n| {
+                    n.saturating_add(
+                        u.get("cache_creation_input_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                    )
+                    .saturating_add(
+                        u.get("cache_read_input_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                    )
+                })
+            });
+            (
+                input,
+                usage
+                    .and_then(|u| u.get("output_tokens"))
+                    .and_then(Value::as_u64),
+            )
+        }
+        Provider::Gemini => {
+            let usage = &value["usageMetadata"];
+            let input = usage.get("promptTokenCount").and_then(Value::as_u64);
+            let output = usage
+                .get("totalTokenCount")
+                .and_then(Value::as_u64)
+                .zip(input)
+                .and_then(|(total, input)| total.checked_sub(input))
+                .or_else(|| {
+                    usage
+                        .get("candidatesTokenCount")
+                        .and_then(Value::as_u64)
+                        .map(|n| {
+                            n.saturating_add(
+                                usage
+                                    .get("thoughtsTokenCount")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0),
+                            )
+                        })
+                });
+            (input, output)
+        }
+        _ => (
+            value
+                .pointer("/usage/prompt_tokens")
+                .and_then(Value::as_u64),
+            value
+                .pointer("/usage/completion_tokens")
+                .and_then(Value::as_u64),
+        ),
+    }
+}
+
+fn parse_reply(value: &Value, ollama: bool) -> Result<Reply> {
+    let content = if ollama {
+        value.pointer("/message/content")
+    } else {
+        value.pointer("/choices/0/message/content")
+    }
+    .and_then(Value::as_str)
+    .filter(|s| !s.trim().is_empty());
+    let content = match content {
+        Some(content) => content,
+        None => {
+            // Model reasoning (mis. SubQ savant) bisa menghabiskan seluruh
+            // batas output untuk reasoning sehingga content null dengan
+            // finish_reason=length. Itu bukan penyedia yang diam, tapi
+            // batas output yang terlalu kecil untuk tugasnya.
+            let length_cutoff = !ollama
+                && value
+                    .pointer("/choices/0/finish_reason")
+                    .and_then(Value::as_str)
+                    == Some("length");
+            return Err(if length_cutoff {
+                "Model kehabisan batas output (semua token dipakai reasoning); naikkan level ke Max atau minta hasil yang lebih pendek"
+            } else {
+                "Penyedia tidak mengembalikan teks"
+            }
+            .into());
+        }
+    };
+    let input = if ollama {
+        value.get("prompt_eval_count")
+    } else {
+        value.pointer("/usage/prompt_tokens")
+    }
+    .and_then(Value::as_u64);
+    let output = if ollama {
+        value.get("eval_count")
+    } else {
+        value.pointer("/usage/completion_tokens")
+    }
+    .and_then(Value::as_u64);
+    Ok(Reply {
+        content: content.into(),
+        input_tokens: input.unwrap_or(0).min(u32::MAX as u64) as u32,
+        output_tokens: output.unwrap_or(0).min(u32::MAX as u64) as u32,
+        metered: input.is_some() && output.is_some(),
+    })
+}
+
+pub async fn models(config: Config, key: Option<String>) -> Result<Vec<String>> {
+    tokio::time::timeout(Duration::from_secs(15), model_list(config, key))
+        .await
+        .map_err(|_| "Connection test timed out")?
+}
+async fn model_list(config: Config, key: Option<String>) -> Result<Vec<String>> {
+    if config.provider == Provider::Demo {
+        return Ok(vec!["demo".into()]);
+    }
+    let mut check = config.clone();
+    check.model = "connection-test".into();
+    check.validate()?;
+    let local = config.provider == Provider::Ollama;
+    let url = format!(
+        "{}{}",
+        config.endpoint.trim_end_matches('/'),
+        if local { "/api/tags" } else { "/models" }
+    );
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let mut request = client.get(url);
+    if !local {
+        let key = match key.filter(|k| !k.trim().is_empty()) {
+            Some(key) => key,
+            None => config_key(&config).await?,
+        };
+        request = match config.provider {
+            Provider::Anthropic => request
+                .header("x-api-key", key)
+                .header("anthropic-version", "2026-10-21"),
+            Provider::Gemini => request.header("x-goog-api-key", key),
+            _ => request.bearer_auth(key),
+        };
+    }
+    let response = request.send().await?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("Connection failed: HTTP {status}").into());
+    }
+    let mut response = response;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if bytes.len() + chunk.len() > 1_048_576 {
+            return Err("Model list exceeds 1 MiB".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let data: Value = serde_json::from_slice(&bytes)?;
+    let entries = data
+        .get(if local || config.provider == Provider::Gemini {
+            "models"
+        } else {
+            "data"
+        })
+        .and_then(Value::as_array)
+        .ok_or("Provider returned an invalid model list")?;
+    let mut names = entries
+        .iter()
+        .filter_map(|entry| {
+            entry
+                .get(if local || config.provider == Provider::Gemini {
+                    "name"
+                } else {
+                    "id"
+                })
+                .and_then(Value::as_str)
+        })
+        .map(|s| s.trim_start_matches("models/").to_owned())
+        .collect::<Vec<_>>();
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+pub async fn config_key(config: &Config) -> Result<String> {
+    if let Ok(key) = std::env::var("QYROQ_API_KEY")
+        && !key.is_empty()
+    {
+        return Ok(key);
+    }
+    let output = tokio::process::Command::new("/usr/bin/secret-tool")
+        .args([
+            "lookup",
+            "application",
+            "io.qyroq.Desktop",
+            "provider",
+            config.provider.key_name(),
+            "endpoint",
+            config.endpoint.trim_end_matches('/'),
+        ])
+        .kill_on_drop(true)
+        .output()
+        .await;
+    if let Ok(output) = output
+        && output.status.success()
+    {
+        let key = String::from_utf8(output.stdout)?.trim().to_owned();
+        if !key.is_empty() {
+            return Ok(key);
+        }
+    }
+    let standard = match config.provider {
+        Provider::OpenAi => "https://api.openai.com/v1",
+        Provider::Anthropic => "https://api.anthropic.com/v1",
+        Provider::Gemini => "https://generativelanguage.googleapis.com/v1beta",
+        _ => "",
+    };
+    if config.endpoint.trim_end_matches('/') == standard {
+        return api_key(config.provider).await;
+    }
+    Err("API key unavailable for this endpoint; save it in Providers".into())
+}
+pub async fn save_config_key(config: &Config, key: String) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    if key.trim().is_empty() || key.len() > 16384 {
+        return Err("Invalid API key".into());
+    }
+    let mut child = tokio::process::Command::new("/usr/bin/secret-tool")
+        .args([
+            "store",
+            "--label=Qyroq API key",
+            "application",
+            "io.qyroq.Desktop",
+            "provider",
+            config.provider.key_name(),
+            "endpoint",
+            config.endpoint.trim_end_matches('/'),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or("Credential service input unavailable")?
+        .write_all(key.as_bytes())
+        .await?;
+    let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
+        .await
+        .map_err(|_| "Credential service timed out")??;
+    if !status.success() {
+        return Err("Secret Service could not save the API key; unlock your keyring".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_usage_includes_thinking_and_cache_tokens() {
+        assert_eq!(
+            usage_counts(
+                &json!({"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":3,"thoughtsTokenCount":9,"totalTokenCount":19}}),
+                Provider::Gemini
+            ),
+            (Some(7), Some(12))
+        );
+        assert_eq!(
+            usage_counts(
+                &json!({"usage":{"input_tokens":7,"cache_creation_input_tokens":2,"cache_read_input_tokens":4,"output_tokens":3}}),
+                Provider::Anthropic
+            ),
+            (Some(13), Some(3))
+        );
+        assert_eq!(usage_counts(&json!({}), Provider::Gemini), (None, None));
+    }
+
+    #[test]
+    fn endpoint_policy_rejects_plaintext_cloud_and_embedded_secrets() {
+        for endpoint in [
+            "http://example.com",
+            "https://key@example.com",
+            "https://example.com?key=secret",
+            "file:///etc/passwd",
+        ] {
+            let config = Config {
+                provider: Provider::Ollama,
+                endpoint: endpoint.into(),
+                model: "test".into(),
+                output_limit: 1024,
+            };
+            assert!(config.validate().is_err(), "{endpoint}");
+        }
+        assert!(
+            Config {
+                provider: Provider::Ollama,
+                endpoint: "http://127.0.0.1:11434".into(),
+                model: "test".into(),
+                output_limit: 1024
+            }
+            .validate()
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn empty_content_with_length_cutoff_names_the_cause() {
+        let err = parse_reply(
+            &json!({"choices":[{"message":{"content":null},"finish_reason":"length"}]}),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("kehabisan batas output"),
+            "{err}"
+        );
+        assert!(parse_reply(&json!({"error":"missing model"}), false).is_err());
+    }
+
+    #[test]
+    fn parses_both_provider_schemas_and_missing_usage() {
+        let reply = parse_reply(
+            &json!({"message":{"content":"lokal"},"eval_count":12,"prompt_eval_count":4}),
+            true,
+        )
+        .unwrap();
+        assert_eq!(reply.output_tokens, 12);
+        assert!(reply.metered);
+        let reply =
+            parse_reply(&json!({"choices":[{"message":{"content":"cloud"}}]}), false).unwrap();
+        assert_eq!(reply.content, "cloud");
+        assert!(!reply.metered);
+        assert!(parse_reply(&json!({"error":"missing model"}), false).is_err());
+    }
+}

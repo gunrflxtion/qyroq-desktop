@@ -1,0 +1,27 @@
+[workspace]
+members = ["crates/qyroq-core", "crates/qyroq-desktop"]
+resolver = "2"
+
+[workspace.package]
+version = "0.3.4"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+
+[workspace.dependencies]
+qyroq-core = { path = "crates/qyroq-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "time", "net", "sync", "macros", "process", "io-util", "fs"] }
+libc = "0.2"
+sha2 = "0.10"
+rusqlite = "0.38"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "form"] }
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
+
