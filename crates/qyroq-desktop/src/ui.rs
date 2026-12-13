@@ -147,7 +147,7 @@ pub enum Message {
     TextSelectAll(TextTarget),
     TextPasted(TextTarget, Option<String>),
     Send,
-    Copy(String),
+    CopyBubble(usize),
     BubbleEdit(usize, text_editor::Action),
     Stop,
     Tick,
@@ -161,7 +161,6 @@ pub enum Message {
     HybridCloud(String),
     HybridRepo(String),
     HybridGithubToken(String),
-    CodespaceStopped(Result<(), String>),
     HybridClientId(String),
     HybridClientSecret(String),
     HybridConnect,
@@ -176,7 +175,7 @@ pub enum Message {
     RunCommand,
     CommandResult(Result<String, String>),
     OpenFile,
-    OpenedFile(Result<Option<(PathBuf, String)>, String>),
+    OpenedFile(u64, Result<Option<(PathBuf, String)>, String>),
     ChooseModel(ModelChoice),
     Level(Level),
     Key(String),
@@ -205,10 +204,17 @@ pub enum Message {
     Close,
     Link(String),
     Diff,
-    DiffResult(Result<String, String>),
+    DiffResult(u64, Result<String, String>),
     Dismiss,
     Tests,
 }
+enum WorkspacePanel {
+    Chat,
+    Review { request: u64, text: String },
+    Terminal,
+    File { title: String, text: String },
+}
+
 struct Bubble {
     role: String,
     editor: text_editor::Content,
@@ -280,11 +286,11 @@ pub struct App {
     profiles: Vec<profiles::ProviderProfile>,
     profile_id: Option<u64>,
     provider_dialog: bool,
-    terminal: bool,
+    workspace_panel: WorkspacePanel,
+    panel_request: u64,
     terminal_editor: text_editor::Content,
     terminal_menu: bool,
     terminal_busy: bool,
-    document_title: String,
     level: Level,
     workspace: PathBuf,
     attachments: Vec<PathBuf>,
@@ -296,7 +302,6 @@ pub struct App {
     status: String,
     goal: String,
     actions: Vec<String>,
-    live: String,
     live_markdown: markdown::Content,
     events: Option<mpsc::Receiver<qyroq_core::agent::Event>>,
     cancel: Option<tokio::sync::watch::Sender<bool>>,
@@ -306,7 +311,6 @@ pub struct App {
     started: Instant,
     painted: bool,
     backdrop: String,
-    diff: Option<String>,
 }
 impl App {
     fn new(store: Store, database: PathBuf, started: Instant) -> qyroq_core::Result<Self> {
@@ -366,17 +370,13 @@ impl App {
             model_names.push(model.clone());
         }
         let store_access = store.setting("native:access", "\"Full\"")?;
-        let hybrid: HybridState =
-            serde_json::from_str(&store.setting("hybrid:state", "\"Off\"")?)
-                .unwrap_or(HybridState::Off);
+        let hybrid: HybridState = serde_json::from_str(&store.setting("hybrid:state", "\"Off\"")?)
+            .unwrap_or(HybridState::Off);
         let hybrid_cloud = store
             .setting("hybrid:cloud", "shell")
             .unwrap_or_else(|_| "shell".into());
         let hybrid_repo = store
-            .setting(
-                "hybrid:repo",
-                qyroq_core::hybrid::CODESPACES_DEFAULT_REPO,
-            )
+            .setting("hybrid:repo", qyroq_core::hybrid::CODESPACES_DEFAULT_REPO)
             .unwrap_or_else(|_| qyroq_core::hybrid::CODESPACES_DEFAULT_REPO.into());
         let mut terminal_editor = text_editor::Content::with_text("$ ");
         terminal_editor.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
@@ -424,11 +424,11 @@ impl App {
             profiles: vec![],
             profile_id: None,
             provider_dialog: false,
-            terminal: false,
+            workspace_panel: WorkspacePanel::Chat,
+            panel_request: 0,
             terminal_editor,
             terminal_menu: false,
             terminal_busy: false,
-            document_title: "Review".into(),
             level,
             workspace: workspace.clone(),
             attachments: vec![],
@@ -440,7 +440,6 @@ impl App {
             status: "Ready".into(),
             goal: String::new(),
             actions: vec![],
-            live: String::new(),
             live_markdown: markdown::Content::new(),
             events: None,
             cancel: None,
@@ -450,7 +449,6 @@ impl App {
             started,
             painted: false,
             backdrop: String::new(),
-            diff: None,
         };
         app.reload()?;
         app.load_profiles()?;
@@ -486,19 +484,34 @@ impl App {
         Ok(())
     }
     fn refresh_choices(&mut self) -> qyroq_core::Result<()> {
-        let mut choices = vec![];
+        use std::collections::HashMap;
+        let mut choices: Vec<ModelChoice> = vec![];
+        let mut routes = HashMap::new();
         let mut profiles: Vec<_> = self.profiles.iter().collect();
         profiles.sort_by_key(|p| Service::ALL.iter().position(|s| *s == p.service));
         for profile in profiles {
-            let mut models = profile.models.clone();
-            if !models.contains(&profile.model) {
-                models.push(profile.model.clone());
-            }
-            for model in models {
-                if !model.is_empty() {
+            let endpoints: Vec<_> = profile
+                .endpoints
+                .iter()
+                .map(|endpoint| endpoint.trim().trim_end_matches('/'))
+                .collect();
+            let models = routes
+                .entry((profile.service.key(), endpoints))
+                .or_insert_with(HashMap::<&str, usize>::new);
+            for model in profile.models.iter().chain(std::iter::once(&profile.model)) {
+                let model = model.trim();
+                if model.is_empty() {
+                    continue;
+                }
+                if let Some(&index) = models.get(model) {
+                    if self.profile_id == Some(profile.id) {
+                        choices[index].profile = profile.id;
+                    }
+                } else {
+                    models.insert(model, choices.len());
                     choices.push(ModelChoice {
                         profile: profile.id,
-                        model,
+                        model: model.to_owned(),
                     });
                 }
             }
@@ -754,11 +767,7 @@ mod tests {
         let _ = app.update(Message::NewAgent);
         let agents = app.store.sessions().unwrap();
         assert_eq!(agents.len(), 3);
-        let created = agents
-            .iter()
-            .find(|s| s.id == app.session)
-            .unwrap()
-            .clone();
+        let created = agents.iter().find(|s| s.id == app.session).unwrap().clone();
         assert!(created.title.starts_with("Agent "));
         assert_eq!(created.profile_id, Some(2));
         let _ = app.update(Message::SelectAgent(second));
@@ -867,10 +876,7 @@ mod tests {
         let mut app = App::new(store, database.clone(), Instant::now()).unwrap();
         let _ = app.update(Message::HybridCloud("codespaces".into()));
         assert_eq!(app.hybrid_cloud, "codespaces");
-        assert_eq!(
-            app.hybrid_repo,
-            qyroq_core::hybrid::CODESPACES_DEFAULT_REPO
-        );
+        assert_eq!(app.hybrid_repo, qyroq_core::hybrid::CODESPACES_DEFAULT_REPO);
         let _ = app.update(Message::HybridSwitch(true));
         assert!(matches!(app.hybrid, HybridState::Preparing));
         assert!(!app.hybrid_popup);
@@ -901,7 +907,7 @@ mod tests {
         store_bubble(&mut app);
         let _ = app.update(Message::BubbleMenu(Some(0)));
         assert_eq!(app.bubble_menu, Some(0));
-        let _ = app.update(Message::Copy("hi".into()));
+        let _ = app.update(Message::CopyBubble(0));
         assert_eq!(app.bubble_menu, None);
         drop(app);
         std::fs::remove_dir_all(root).unwrap();

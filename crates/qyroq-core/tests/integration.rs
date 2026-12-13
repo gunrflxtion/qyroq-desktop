@@ -217,7 +217,7 @@ async fn team_uses_independent_planner_reviewer_and_executor_contexts() {
     )
     .await
     .unwrap();
-    assert_eq!(reply.input_tokens, 300);
+    assert_eq!(reply.input_tokens, 400);
     let roles = roles.lock().unwrap();
     assert!(roles.contains(&"planner".into()) && roles.contains(&"reviewer".into()));
     assert_eq!(roles.last().unwrap(), "executor");
@@ -598,7 +598,13 @@ async fn agent_compaction_keeps_current_goal_and_journal_access() {
     let (_, run) = f.run();
     let server = Mock::new(move |request| {
         let messages = request["messages"].as_array().unwrap();
-        assert_eq!(messages.last().unwrap()["content"], "current goal");
+        let last = messages.last().unwrap()["content"].as_str().unwrap();
+        assert!(last == "current goal" || last.starts_with("Belum ada tindakan"));
+        assert!(
+            messages
+                .iter()
+                .any(|message| message["content"] == "current goal")
+        );
         assert!(
             messages
                 .iter()
@@ -1056,4 +1062,45 @@ async fn native_access_modes_enforce_read_only_and_ask_before_edit() {
         assert_eq!(target.exists(), approval);
         assert_eq!(f.work.join("terminal.txt").exists(), approval);
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn hybrid_terminal_never_replays_a_cloud_failure_locally() {
+    use qyroq_core::hybrid::{Destination, HybridState};
+    let fixture = Fixture::new();
+    let (_store, run) = fixture.run();
+    let mut context = fixture.context(run);
+    context.full_access = true;
+    let mut target = HybridState::On {
+        account: "test".into(),
+        project: "test".into(),
+        ssh_host: "example.invalid".into(),
+        ssh_port: 22,
+        ssh_user: "test".into(),
+        key_path: PathBuf::new(),
+    }
+    .target()
+    .unwrap();
+    let command = call(
+        "terminal.run",
+        json!({"argv": ["/bin/sh", "-c", "printf ok > local.txt"]}),
+    );
+
+    context.hybrid = Some(target.clone());
+    assert!(context.execute(&command, 0).await.is_err());
+    assert!(!fixture.work.join("local.txt").exists());
+
+    target.destination = Destination::Local;
+    context.hybrid = Some(target);
+    assert!(
+        context
+            .execute(&command, 0)
+            .await
+            .unwrap()
+            .contains("exit=0")
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.work.join("local.txt")).unwrap(),
+        "ok"
+    );
 }

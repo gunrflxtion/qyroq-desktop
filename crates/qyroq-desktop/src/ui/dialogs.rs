@@ -5,7 +5,10 @@ use crate::{
 };
 use iced::{
     Element, Font, Length, alignment,
-    widget::{self, Space, button, column, container, mouse_area, pick_list, row, scrollable, text, text_input},
+    widget::{
+        self, Space, button, column, container, mouse_area, pick_list, row, scrollable, text,
+        text_input,
+    },
 };
 
 impl App {
@@ -29,65 +32,6 @@ impl App {
             ]
             .spacing(16)
             .into()
-        } else if let Some(document) = &self.diff {
-            column![
-                self.dialog_header(&self.document_title),
-                scrollable(
-                    text(if document.is_empty() {
-                        if self.document_title == "Review" {
-                            "No tracked changes."
-                        } else {
-                            "(Empty file)"
-                        }
-                    } else {
-                        document
-                    })
-                    .font(Font::MONOSPACE)
-                    .size(12)
-                )
-                .height(Length::Fill)
-            ]
-            .spacing(14)
-            .into()
-        } else if self.terminal {
-            let editor = container(
-                mouse_area(
-                    widget::text_editor(&self.terminal_editor)
-                        .on_action(Message::TerminalEdit)
-                        .key_binding(|key| {
-                            if key.key
-                                == iced::keyboard::Key::Named(
-                                    iced::keyboard::key::Named::Enter,
-                                )
-                                && (key.modifiers.is_empty() || key.modifiers.command())
-                            {
-                                Some(text_editor::Binding::Custom(Message::RunCommand))
-                            } else {
-                                text_editor::Binding::from_key_press(key)
-                            }
-                        })
-                        .height(Length::Fill)
-                        .size(12)
-                        .font(Font::MONOSPACE)
-                        .padding(10)
-                        .style(theme::editor),
-                )
-                .on_right_press(Message::TextMenu(TextTarget::Terminal, true)),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill);
-            let mut col = column![
-                self.dialog_header("Terminal"),
-                text(self.workspace.to_string_lossy().into_owned())
-                    .size(11)
-                    .color(self.tokens().muted),
-                editor,
-            ]
-            .spacing(14);
-            if self.terminal_menu {
-                col = col.push(self.text_menu(TextTarget::Terminal));
-            }
-            col.into()
         } else if self.provider_dialog {
             let t = self.tokens();
             let provider = pick_list(Service::ALL, Some(self.service), Message::Service)
@@ -134,9 +78,7 @@ impl App {
                         button(icons::view(Icon::Close))
                             .padding(7)
                             .style(theme::quiet)
-                            .on_press_maybe(
-                                (!self.saving).then_some(Message::RemoveEndpoint(0)),
-                            )
+                            .on_press_maybe((!self.saving).then_some(Message::RemoveEndpoint(0)),)
                     )
                     .padding([3, 8])
                     .align_right(Length::Fill)
@@ -227,6 +169,68 @@ impl App {
                 .into(),
         )
     }
+    pub(super) fn workspace_tool(&self) -> Option<Element<'_, Message>> {
+        let body = match &self.workspace_panel {
+            WorkspacePanel::Chat => return None,
+            WorkspacePanel::Review { text, .. } => self.document("Review", text),
+            WorkspacePanel::File { title, text } => self.document(title, text),
+            WorkspacePanel::Terminal => {
+                let editor = container(
+                    mouse_area(
+                        widget::text_editor(&self.terminal_editor)
+                            .on_action(Message::TerminalEdit)
+                            .key_binding(|key| {
+                                if key.key
+                                    == iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter)
+                                    && (key.modifiers.is_empty() || key.modifiers.command())
+                                {
+                                    Some(text_editor::Binding::Custom(Message::RunCommand))
+                                } else {
+                                    text_editor::Binding::from_key_press(key)
+                                }
+                            })
+                            .height(Length::Fill)
+                            .size(12)
+                            .font(Font::MONOSPACE)
+                            .padding(10)
+                            .style(theme::editor),
+                    )
+                    .on_right_press(Message::TextMenu(TextTarget::Terminal, true)),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill);
+                let mut col = column![
+                    self.dialog_header("Terminal"),
+                    text(self.workspace.to_string_lossy().into_owned())
+                        .size(11)
+                        .color(self.tokens().muted),
+                    editor,
+                ]
+                .spacing(14);
+                if self.terminal_menu {
+                    col = col.push(self.text_menu(TextTarget::Terminal));
+                }
+                col.into()
+            }
+        };
+        Some(
+            container(body)
+                .padding(22)
+                .height(Length::Fill)
+                .width(Length::Fill)
+                .into(),
+        )
+    }
+
+    fn document<'a>(&self, title: &'a str, content: &'a str) -> Element<'a, Message> {
+        column![
+            self.dialog_header(title),
+            scrollable(text(content).font(Font::MONOSPACE).size(12)).height(Length::Fill),
+        ]
+        .spacing(14)
+        .into()
+    }
+
     fn dialog_header<'a>(&self, title: &'a str) -> Element<'a, Message> {
         row![
             text(title).size(19).width(Length::Fill),

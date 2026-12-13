@@ -36,13 +36,13 @@ fn centered_dropdown<'a>(label: String, size: f32) -> Element<'a, Message> {
     .into()
 }
 /// Isi menu klik kanan pada bubble chat: salin isi dan pilih semua teks.
-fn bubble_menu_items<'a>(index: usize, raw: &str) -> Element<'a, Message> {
+fn bubble_menu_items<'a>(index: usize) -> Element<'a, Message> {
     column![
         button(text("Copy").size(12))
             .width(Length::Fill)
             .padding([7, 10])
             .style(theme::quiet)
-            .on_press(Message::Copy(raw.to_owned())),
+            .on_press(Message::CopyBubble(index)),
         button(text("Select All").size(12))
             .width(Length::Fill)
             .padding([7, 10])
@@ -370,7 +370,7 @@ impl App {
     }
     fn center(&self, width: f32) -> Element<'_, Message> {
         let content = if self.route == Route::Chat {
-            self.chat()
+            self.workspace_tool().unwrap_or_else(|| self.chat())
         } else {
             self.settings()
         };
@@ -411,7 +411,7 @@ impl App {
                 let copy = button(icons::view(Icon::Copy).width(14).height(14))
                     .padding([2, 6])
                     .style(theme::quiet)
-                    .on_press(Message::Copy(bubble.raw.clone()));
+                    .on_press(Message::CopyBubble(index));
                 let bubble_body = column![
                     container(
                         container(body)
@@ -432,8 +432,7 @@ impl App {
                 .spacing(4);
                 feed = feed.push(
                     container(
-                        mouse_area(bubble_body)
-                            .on_right_press(Message::BubbleMenu(Some(index))),
+                        mouse_area(bubble_body).on_right_press(Message::BubbleMenu(Some(index))),
                     )
                     .width(Length::Fill),
                 );
@@ -441,7 +440,7 @@ impl App {
                     feed = feed.push(
                         row![
                             Space::new().width(Length::Fill),
-                            container(bubble_menu_items(index, &bubble.raw))
+                            container(bubble_menu_items(index))
                                 .width(160)
                                 .style(theme::panel),
                         ]
@@ -503,7 +502,7 @@ impl App {
                 let copy = button(icons::view(Icon::Copy).width(14).height(14))
                     .padding([2, 6])
                     .style(theme::quiet)
-                    .on_press(Message::Copy(bubble.raw.clone()));
+                    .on_press(Message::CopyBubble(index));
                 let bubble_body = column![
                     container(card)
                         .padding([16, 20])
@@ -514,14 +513,13 @@ impl App {
                 .spacing(4);
                 feed = feed.push(
                     container(
-                        mouse_area(bubble_body)
-                            .on_right_press(Message::BubbleMenu(Some(index))),
+                        mouse_area(bubble_body).on_right_press(Message::BubbleMenu(Some(index))),
                     )
                     .width(Length::Fill),
                 );
                 if self.bubble_menu == Some(index) {
                     feed = feed.push(
-                        container(bubble_menu_items(index, &bubble.raw))
+                        container(bubble_menu_items(index))
                             .width(160)
                             .style(theme::panel),
                     );
@@ -529,7 +527,7 @@ impl App {
             }
         }
         if self.busy {
-            let body: Element<'_, Message> = if self.live.is_empty() {
+            let body: Element<'_, Message> = if self.live_markdown.items().is_empty() {
                 text("Agent is working…").color(t.muted).into()
             } else {
                 markdown::view(
@@ -594,8 +592,7 @@ impl App {
             .padding(2)
             .style(theme::editor);
         let input = container(
-            mouse_area(input)
-                .on_right_press(Message::TextMenu(TextTarget::Composer, true)),
+            mouse_area(input).on_right_press(Message::TextMenu(TextTarget::Composer, true)),
         )
         .width(Length::Fill);
         let center = layout::columns(self.width, self.left, self.right, false).center;
@@ -730,16 +727,18 @@ impl App {
         }
         for choice in &self.model_choices {
             let selected = Some(choice.profile) == self.profile_id && choice.model == self.model;
-            let mut label =
-                column![text(choice.model.chars().take(34).collect::<String>()).size(12)]
-                    .spacing(3);
+            let mut label = column![text(&choice.model).size(12)].spacing(3);
             if self
                 .model_choices
                 .iter()
                 .any(|other| other.profile != choice.profile && other.model == choice.model)
                 && let Some(profile) = self.profiles.iter().find(|p| p.id == choice.profile)
             {
-                label = label.push(text(&profile.endpoint).size(10).color(t.muted));
+                label = label.push(
+                    text(format!("Profile #{} · {}", profile.id, profile.endpoint))
+                        .size(10)
+                        .color(t.muted),
+                );
             }
             items = items.push(
                 button(
@@ -838,9 +837,7 @@ impl App {
         let mut col = column![
             widget::toggler(matches!(
                 self.hybrid,
-                HybridState::On { .. }
-                    | HybridState::OnCodespaces { .. }
-                    | HybridState::Preparing
+                HybridState::On { .. } | HybridState::OnCodespaces { .. } | HybridState::Preparing
             ))
             .label("Hybrid")
             .size(14)
@@ -849,7 +846,9 @@ impl App {
         ]
         .spacing(8);
         match &self.hybrid {
-            HybridState::On { account, project, .. } => {
+            HybridState::On {
+                account, project, ..
+            } => {
                 col = col.push(text(format!("Hybrid aktif · {account}")).size(12));
                 col = col.push(text(format!("Project: {project}")).size(11).color(t.muted));
                 col = col.push(

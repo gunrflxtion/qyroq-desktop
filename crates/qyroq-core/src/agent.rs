@@ -305,13 +305,17 @@ pub async fn perform(
     context.store.action_state(id, "started", "")?;
     context.events = Some(events.clone());
     let _ = events.send(Event::Progress(format!("Langkah {id}: {}", call.name)));
-    let result = tokio::time::timeout(
-        Duration::from_secs(if call.name == "agent.run" { 600 } else { 45 }),
-        context.execute(call, id),
-    )
-    .await
-    .map_err(|_| -> crate::Error { "Alat melewati 45 detik; efek tindakan perlu ditinjau".into() })
-    .and_then(|r| r);
+    let seconds = match call.name.as_str() {
+        "agent.run" => 600,
+        "terminal.run" if context.hybrid.is_some() => 240,
+        _ => 45,
+    };
+    let result = tokio::time::timeout(Duration::from_secs(seconds), context.execute(call, id))
+        .await
+        .map_err(|_| -> crate::Error {
+            format!("Alat melewati {seconds} detik; efek tindakan perlu ditinjau").into()
+        })
+        .and_then(|r| r);
     match result {
         Ok(output) => {
             context.store.action_state(id, "completed", &output)?;
@@ -435,6 +439,11 @@ async fn execute(
         AccessMode::Ask => "Pembacaan diizinkan; setiap perubahan, perintah terminal, dan aksi browser memerlukan konfirmasi pengguna.",
         AccessMode::ReadOnly => "Hanya alat file.list/read/search dan git.status/diff/log diizinkan. Jangan mengubah berkas, menjalankan terminal, atau melakukan aksi browser.",
     }));
+    if let Some(target) = &context.hybrid
+        && target.destination != crate::hybrid::Destination::Local
+    {
+        instructions.push_str(" Hybrid aktif. terminal.run berjalan di workspace cloud, sementara alat file dan Git mengakses workspace lokal. Perubahan di kedua workspace tidak tersinkron otomatis. Verifikasi dengan alat yang mengakses workspace tempat perubahan terjadi.");
+    }
     if options.team {
         let _ = events.send(Event::Progress(
             "Multi-agent: planner dan reviewer menganalisis secara paralel".into(),

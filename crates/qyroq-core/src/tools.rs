@@ -35,6 +35,7 @@ pub struct Context {
     /// Eskalasi: true bila satu langkah lokal sudah terbukti terlalu berat,
     /// sehingga langkah terminal berikutnya langsung ke cloud.
     pub escalated: bool,
+    cloud_shell_ready: bool,
 }
 
 pub const CATALOG: &str = "file.list {path?}; file.read {path,start_line?:0,max_lines?:200}; file.search {path,query}; file.write {path,content}; file.patch {path,old,new} replaces exactly one occurrence (preferred for edits); run.journal {}; checkpoint.restore {action_id}; terminal.run {argv:[program,args],network?:bool}; git.status {}; git.diff {}; git.log {}; memory.search {query?}; memory.save {content}; memory.delete {id}; mcp.list {}; mcp.call {tool,arguments}; lsp.symbols {query?}; lsp.hover {path,line,character}; browser.navigate {url}; browser.click {selector}; browser.type {selector,text}; browser.text {}; browser.screenshot {path}";
@@ -171,10 +172,12 @@ impl Context {
             database: database.to_path_buf(),
             hybrid: None,
             escalated: false,
+            cloud_shell_ready: false,
         })
     }
     pub async fn execute(&mut self, call: &Call, action: i64) -> Result<String> {
         if self.full_access
+            && !(call.name == "terminal.run" && self.hybrid.is_some())
             && let Some(result) = crate::native_tools::execute(&self.workspace, call).await
         {
             return result;
@@ -368,39 +371,40 @@ impl Context {
                             .ok_or_else(|| "argv harus teks".into())
                     })
                     .collect::<Result<Vec<String>>>()?;
-                // Cloud Hybrid: tugas yang dirutekan ke cloud menjalankan
-                // perintah terminal di Cloud Shell lewat SSH, bukan lokal.
-                // High dirutekan ke CloudRun di peta, tapi v1 belum punya
-                // runner Cloud Run, jadi dialihkan ke Cloud Shell untuk
-                // tugas pendek, dengan catatan yang terlihat.
-                if let Some(target) = &self.hybrid {
-                    let routed = self.escalated
-                        || matches!(
-                            target.destination,
-                            crate::hybrid::Destination::CloudShell
-                                | crate::hybrid::Destination::CloudRun
-                        );
-                    if routed {
-                        let note = if target.destination
-                            == crate::hybrid::Destination::CloudRun
-                        {
-                            " (Cloud Run belum tersedia di v1; dialihkan ke Cloud Shell untuk tugas pendek)"
-                        } else {
-                            ""
-                        };
-                        match crate::hybrid::run_remote(target, &argv, 40).await {
-                            Ok(out) => {
-                                return Ok(format!("[dijalankan di cloud{note}]\n{out}"));
-                            }
-                            Err(e) => {
-                                let _ = self.events.as_ref().map(|events| {
-                                    events.send(crate::agent::Event::Progress(format!(
-                                        "Cloud gagal ({e}); fallback ke lokal"
-                                    )))
-                                });
-                            }
-                        }
+                if let Some(target) = &mut self.hybrid
+                    && (self.escalated || target.destination != crate::hybrid::Destination::Local)
+                {
+                    if target.destination == crate::hybrid::Destination::CloudRun
+                        && let Some(output) = crate::hybrid::run_cloud_job(
+                            self.store.setting("hybrid:client_id", "")?,
+                            &argv,
+                        )
+                        .await?
+                    {
+                        return Ok(output);
                     }
+                    if !self.cloud_shell_ready && target.codespace.is_none() {
+                        let client_id = self.store.setting("hybrid:client_id", "")?;
+                        if client_id.is_empty() {
+                            return Err("Hubungkan ulang akun Google di menu Hybrid".into());
+                        }
+                        crate::hybrid::refresh_environment(client_id, target).await?;
+                        self.cloud_shell_ready = true;
+                    }
+                    let output = crate::hybrid::run_remote(target, &argv, 60).await?;
+                    return Ok(format!("[dijalankan di cloud]\n{output}"));
+                }
+                if self.full_access {
+                    let result = crate::native_tools::execute(&self.workspace, call)
+                        .await
+                        .expect("native terminal tool is registered");
+                    if result
+                        .as_ref()
+                        .is_err_and(|e| e.to_string().contains("melewati timeout"))
+                    {
+                        self.escalated = true;
+                    }
+                    return result;
                 }
                 let result = sandbox::output(
                     sandbox::command(
@@ -417,7 +421,11 @@ impl Context {
                 // Eskalasi: perintah lokal yang kehabisan waktu membuktikan
                 // tugas lebih berat dari perkiraan; langkah terminal
                 // berikutnya langsung ke cloud.
-                if result.is_err() && self.hybrid.is_some() {
+                if self.hybrid.is_some()
+                    && result
+                        .as_ref()
+                        .is_err_and(|e| e.to_string().contains("melewati timeout"))
+                {
                     self.escalated = true;
                     let _ = self.events.as_ref().map(|events| {
                         events.send(crate::agent::Event::Progress(

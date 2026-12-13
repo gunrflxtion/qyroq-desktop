@@ -176,6 +176,47 @@ impl App {
 mod tests {
     use super::*;
     #[test]
+    fn model_menu_groups_duplicate_routes_and_preserves_agent_profiles() {
+        let root = std::env::temp_dir().join(format!("qyroq-model-menu-{}", std::process::id()));
+        let database = root.join("state.db");
+        let store = Store::open(&database).unwrap();
+        let session = store.create_session().unwrap();
+        store.set_session_profile(session, Some(9)).unwrap();
+        let saved = serde_json::json!([
+            {"id":4,"service":"Subq","endpoint":"https://api.subq.ai/v1","models":["shared","shared","first-only"],"model":"shared"},
+            {"id":9,"service":"Subq","endpoint":"https://api.subq.ai/v1/","models":["shared","second-only"],"model":"shared"},
+            {"id":11,"service":"Subq","endpoint":"https://api.subq.ai/v1","endpoints":["https://api.subq.ai/v1","https://other.example/v1"],"models":[],"model":"shared"}
+        ]).to_string();
+        store.set_setting("native:profiles", &saved).unwrap();
+        let mut app = App::new(store, database.clone(), Instant::now()).unwrap();
+        let _ = app.update(Message::ModelMenu(true));
+        let choices: Vec<_> = app
+            .model_choices
+            .iter()
+            .map(|c| (c.model.as_str(), c.profile))
+            .collect();
+        assert_eq!(
+            choices,
+            [
+                ("shared", 9),
+                ("first-only", 4),
+                ("second-only", 9),
+                ("shared", 11)
+            ]
+        );
+        assert_eq!(app.store.setting("native:profiles", "").unwrap(), saved);
+        let selected = app.model_choices[0].clone();
+        let _ = app.update(Message::ChooseModel(selected));
+        drop(app);
+        let app = App::new(Store::open(&database).unwrap(), database, Instant::now()).unwrap();
+        assert_eq!(app.session, session);
+        assert_eq!(app.profile_id, Some(9));
+        assert_eq!(app.profiles.len(), 3);
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn profiles_with_the_same_service_remain_independent_after_edit_and_restart() {
         let root = std::env::temp_dir().join(format!("qyroq-profiles-{}", std::process::id()));
         let database = root.join("state.db");
@@ -191,10 +232,7 @@ mod tests {
         let first = app.profiles[0].clone();
         app.fresh_provider_draft();
         let _ = app.update(Message::Service(Service::Custom));
-        let _ = app.update(Message::EndpointAt(
-            0,
-            "http://127.0.0.1:4321/v1".into(),
-        ));
+        let _ = app.update(Message::EndpointAt(0, "http://127.0.0.1:4321/v1".into()));
         let _ = app.update(Message::Model("second".into()));
         let _ = app.update(Message::Save);
         assert_eq!(app.profiles.len(), 2);
@@ -230,16 +268,10 @@ mod tests {
         assert!(app.profiles.is_empty());
         app.fresh_provider_draft();
         assert!(!app.provider_dialog);
-        assert_eq!(
-            app.endpoints,
-            vec!["https://api.openai.com/v1".to_string()]
-        );
+        assert_eq!(app.endpoints, vec!["https://api.openai.com/v1".to_string()]);
         app.endpoints.push(String::new());
         assert_eq!(app.endpoints.len(), 2);
-        let _ = app.update(Message::EndpointAt(
-            1,
-            "https://api.example.com/v1".into(),
-        ));
+        let _ = app.update(Message::EndpointAt(1, "https://api.example.com/v1".into()));
         let _ = app.update(Message::Model("gpt-4o".into()));
         let _ = app.update(Message::Save);
         assert!(!app.provider_dialog);
@@ -269,8 +301,12 @@ mod tests {
         assert_eq!(app.profiles[0].model, "gpt-4o");
         assert_eq!(app.profiles[1].model, "gpt-4o-copy");
         drop(app);
-        let mut restored =
-            App::new(Store::open(&database).unwrap(), database.clone(), Instant::now()).unwrap();
+        let mut restored = App::new(
+            Store::open(&database).unwrap(),
+            database.clone(),
+            Instant::now(),
+        )
+        .unwrap();
         assert_eq!(restored.profiles.len(), 2);
         assert_eq!(restored.profiles[0].endpoints.len(), 2);
         assert_eq!(restored.endpoints.len(), 2);

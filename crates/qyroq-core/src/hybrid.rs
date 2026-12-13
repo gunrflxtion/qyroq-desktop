@@ -10,6 +10,15 @@
 //!   50 jam/minggu). Tugas panjang ke Cloud Run / Cloud Functions.
 //! - Kunci dan seed tidak pernah ikut terkirim ke cloud.
 
+mod cloud_run;
+
+pub(crate) async fn run_cloud_job(client_id: String, argv: &[String]) -> Result<Option<String>> {
+    if let Some(job) = cloud_run::configured_job() {
+        return cloud_run::run(&job, client_id, argv).await.map(Some);
+    }
+    Ok(None)
+}
+
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, time::Duration};
@@ -82,14 +91,18 @@ impl HybridState {
                 ssh_user: ssh_user.clone(),
                 key_path: key_path.clone(),
                 codespace: None,
+                codespace_repo: None,
             }),
-            Self::OnCodespaces { codespace, .. } => Some(HybridTarget {
+            Self::OnCodespaces {
+                repo, codespace, ..
+            } => Some(HybridTarget {
                 destination: Destination::Codespaces,
                 ssh_host: String::new(),
                 ssh_port: 0,
                 ssh_user: String::new(),
                 key_path: PathBuf::new(),
                 codespace: Some(codespace.clone()),
+                codespace_repo: Some(repo.clone()),
             }),
             _ => None,
         }
@@ -106,6 +119,8 @@ pub struct HybridTarget {
     pub key_path: PathBuf,
     #[serde(default)]
     pub codespace: Option<String>,
+    #[serde(default)]
+    pub codespace_repo: Option<String>,
 }
 
 /// Klasifikasi level tugas dari isi perintah, sesuai tabel router.
@@ -200,6 +215,28 @@ pub struct Environment {
     pub state: Option<String>,
 }
 
+pub async fn refresh_environment(client_id: String, target: &mut HybridTarget) -> Result<()> {
+    let client = OAuthClient {
+        client_id,
+        client_secret: load_oauth_client_secret().await?,
+    };
+    let token = refresh_access_token(&client, &load_refresh_token().await?).await?;
+    let environment = start_environment(&token, &public_key()?).await?;
+    target.ssh_host = environment
+        .ssh_host
+        .ok_or("Cloud Shell tidak mengembalikan alamat SSH")?;
+    target.ssh_user = environment
+        .ssh_username
+        .ok_or("Cloud Shell tidak mengembalikan username SSH")?;
+    target.ssh_port = environment
+        .ssh_port
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port != 0)
+        .ok_or("Port SSH Cloud Shell tidak valid")?;
+    target.key_path = ensure_ssh_key()?;
+    Ok(())
+}
+
 fn http_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -217,45 +254,45 @@ async fn check(response: reqwest::Response) -> Result<reqwest::Response> {
     Err(format!("Cloud Shell API {status}: {short}").into())
 }
 
-/// Menyalakan environment Cloud Shell (idempotent bila sudah jalan).
-pub async fn start_environment(token: &str) -> Result<()> {
+pub async fn start_environment(token: &str, public_key: &str) -> Result<Environment> {
+    const API: &str = "https://cloudshell.googleapis.com/v1";
     let client = http_client()?;
     let response = client
         .post(format!("{CLOUDSHELL_API}:start"))
         .bearer_auth(token)
-        .json(&serde_json::json!({}))
+        .json(&serde_json::json!({ "publicKeys": [public_key] }))
         .send()
         .await?;
-    check(response).await?;
-    Ok(())
-}
-
-/// Mendaftarkan kunci SSH publik aplikasi. 409 (sudah ada) dianggap berhasil.
-pub async fn add_public_key(token: &str, public_key: &str) -> Result<()> {
-    let client = http_client()?;
-    let response = client
-        .post(format!("{CLOUDSHELL_API}:addPublicKey"))
-        .bearer_auth(token)
-        .json(&serde_json::json!({ "key": public_key }))
-        .send()
-        .await?;
-    if response.status() == reqwest::StatusCode::CONFLICT {
-        return Ok(());
-    }
-    check(response).await?;
-    Ok(())
-}
-
-/// Mengambil alamat SSH environment.
-pub async fn get_environment(token: &str) -> Result<Environment> {
-    let client = http_client()?;
-    let response = client
-        .get(CLOUDSHELL_API)
-        .bearer_auth(token)
-        .send()
-        .await?;
-    let response = check(response).await?;
-    Ok(response.json().await?)
+    let mut operation: serde_json::Value = check(response).await?.json().await?;
+    tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            if operation["done"].as_bool() == Some(true) {
+                if let Some(error) = operation.get("error") {
+                    return Err(format!("Cloud Shell gagal mulai: {error}").into());
+                }
+                return Ok(serde_json::from_value(
+                    operation["response"]["environment"].take(),
+                )?);
+            }
+            let name = operation["name"]
+                .as_str()
+                .filter(|name| {
+                    name.starts_with("operations/")
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"/_-".contains(&b))
+                })
+                .ok_or("Cloud Shell tidak mengembalikan operasi yang valid")?;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let response = client
+                .get(format!("{API}/{name}"))
+                .bearer_auth(token)
+                .send()
+                .await?;
+            operation = check(response).await?.json().await?;
+        }
+    })
+    .await?
 }
 
 // ---------------------------------------------------------------------------
@@ -280,11 +317,7 @@ struct TokenResponse {
 
 async fn exchange_token(form: &[(&str, String)]) -> Result<TokenResponse> {
     let http = http_client()?;
-    let response = http
-        .post(TOKEN_URL)
-        .form(form)
-        .send()
-        .await?;
+    let response = http.post(TOKEN_URL).form(form).send().await?;
     if !response.status().is_success() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
@@ -301,6 +334,13 @@ pub async fn login_flow(client: &OAuthClient) -> Result<(String, String)> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let redirect = format!("http://127.0.0.1:{port}");
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest, Sha256};
+    let mut random = [0u8; 64];
+    std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut random)?;
+    let state = URL_SAFE_NO_PAD.encode(&random[..32]);
+    let verifier = URL_SAFE_NO_PAD.encode(&random[32..]);
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     let url = reqwest::Url::parse_with_params(
         AUTH_URL,
         [
@@ -310,41 +350,51 @@ pub async fn login_flow(client: &OAuthClient) -> Result<(String, String)> {
             ("scope", SCOPES),
             ("access_type", "offline"),
             ("prompt", "consent"),
+            ("state", state.as_str()),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
         ],
     )
     .map_err(|e| -> crate::Error { e.into() })?;
     std::process::Command::new("xdg-open")
         .arg(url.as_str())
         .spawn()
-        .map_err(|_| -> crate::Error {
-            "Tidak bisa membuka browser untuk login Google".into()
-        })?;
+        .map_err(|_| -> crate::Error { "Tidak bisa membuka browser untuk login Google".into() })?;
     let (mut stream, _) =
         tokio::time::timeout(Duration::from_secs(300), listener.accept()).await??;
-    let mut buf = vec![0u8; 8192];
-    let n = stream.read(&mut buf).await?;
-    let request = String::from_utf8_lossy(&buf[..n]).into_owned();
-    let code = request
+    let mut buf = Vec::with_capacity(1024);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !buf.ends_with(b"\r\n\r\n") && buf.len() < 8192 {
+            buf.push(stream.read_u8().await?);
+        }
+        Ok::<_, std::io::Error>(())
+    })
+    .await??;
+    let request = std::str::from_utf8(&buf)?;
+    let target = request
         .split_whitespace()
         .nth(1)
-        .and_then(|path| {
-            path.split('?')
-                .nth(1)
-                .and_then(|q| q.split('&').find_map(|p| p.strip_prefix("code=")))
-        })
-        .ok_or_else(|| -> crate::Error { "Login Google dibatalkan atau gagal".into() })?;
+        .filter(|path| path.starts_with("/?"))
+        .ok_or("Callback Google tidak valid")?;
+    let callback = reqwest::Url::parse(&format!("{redirect}{target}"))?;
+    let parameters: std::collections::HashMap<_, _> = callback.query_pairs().collect();
+    if parameters.get("state").map(|v| v.as_ref()) != Some(state.as_str()) {
+        return Err("State login Google tidak cocok".into());
+    }
+    let code = parameters
+        .get("code")
+        .ok_or("Login Google dibatalkan atau gagal")?;
     let body = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html><body><h2>Login Google berhasil.</h2><p>Kembali ke Qyroq.</p></body></html>";
     let _ = stream.write_all(body.as_bytes()).await;
     let _ = stream.shutdown().await;
-    let tokens = exchange_token(
-        &[
-            ("grant_type", "authorization_code".to_string()),
-            ("code", code.to_string()),
-            ("redirect_uri", redirect),
-            ("client_id", client.client_id.clone()),
-            ("client_secret", client.client_secret.clone()),
-        ],
-    )
+    let tokens = exchange_token(&[
+        ("grant_type", "authorization_code".to_string()),
+        ("code", code.to_string()),
+        ("code_verifier", verifier),
+        ("redirect_uri", redirect),
+        ("client_id", client.client_id.clone()),
+        ("client_secret", client.client_secret.clone()),
+    ])
     .await?;
     let refresh = tokens
         .refresh_token
@@ -353,18 +403,13 @@ pub async fn login_flow(client: &OAuthClient) -> Result<(String, String)> {
 }
 
 /// Menukar refresh token dengan access token baru.
-pub async fn refresh_access_token(
-    client: &OAuthClient,
-    refresh_token: &str,
-) -> Result<String> {
-    let tokens = exchange_token(
-        &[
-            ("grant_type", "refresh_token".to_string()),
-            ("refresh_token", refresh_token.to_string()),
-            ("client_id", client.client_id.clone()),
-            ("client_secret", client.client_secret.clone()),
-        ],
-    )
+pub async fn refresh_access_token(client: &OAuthClient, refresh_token: &str) -> Result<String> {
+    let tokens = exchange_token(&[
+        ("grant_type", "refresh_token".to_string()),
+        ("refresh_token", refresh_token.to_string()),
+        ("client_id", client.client_id.clone()),
+        ("client_secret", client.client_secret.clone()),
+    ])
     .await?;
     Ok(tokens.access_token)
 }
@@ -530,11 +575,13 @@ async fn gh_output(args: &[&str], token: &Option<String>) -> Result<std::process
     if let Some(token) = token {
         command.env("GH_TOKEN", token);
     }
-    command.kill_on_drop(true).output().await.map_err(
-        |_| -> crate::Error {
+    command
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|_| -> crate::Error {
             "GitHub CLI (gh) belum terpasang. Pasang dari cli.github.com".into()
-        },
-    )
+        })
 }
 
 fn gh_stdout(output: std::process::Output, what: &str) -> Result<String> {
@@ -597,6 +644,8 @@ pub async fn codespace_create(repo: &str, token: &Option<String>) -> Result<Stri
             repo,
             "--machine",
             CODESPACES_MACHINE,
+            "--idle-timeout",
+            "5m",
         ],
         token,
     )
@@ -620,13 +669,32 @@ pub async fn codespace_run(
     command: &str,
     token: &Option<String>,
 ) -> Result<String> {
-    let output = gh_output(
-        &["codespace", "ssh", "--codespace", codespace, "--", command],
-        token,
-    )
-    .await?;
-    let text = gh_stdout(output, "Perintah codespace")?;
-    Ok(text.chars().take(64 * 1024).collect())
+    let key = ensure_ssh_key()?;
+    let mut gh = tokio::process::Command::new("gh");
+    gh.args(["codespace", "ssh", "--codespace", codespace, "--", "-i"])
+        .arg(key)
+        .args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "ConnectTimeout=20",
+        ])
+        .arg(command);
+    gh.env("GH_PROMPT_DISABLED", "1");
+    if let Some(token) = token {
+        gh.env("GH_TOKEN", token);
+    }
+    let output = crate::sandbox::capture(gh, 120).await?;
+    let mut reply = gh_stdout(output.clone(), "Perintah codespace")?;
+    if !output.stderr.is_empty() {
+        if !reply.is_empty() {
+            reply.push('\n');
+        }
+        reply.push_str(String::from_utf8_lossy(&output.stderr).trim());
+    }
+    Ok(reply)
 }
 
 /// Mematikan codespace (tagihan core-hours berhenti, file tetap ada).
@@ -704,7 +772,7 @@ pub async fn load_github_token() -> Result<String> {
 
 /// Direktori data hybrid (di bawah direktori data aplikasi).
 pub fn data_dir() -> Result<PathBuf> {
-    Ok(crate::store::data_path()?.join("hybrid"))
+    Ok(crate::store::data_path()?.with_file_name("hybrid"))
 }
 
 /// Memastikan kunci ed25519 aplikasi ada; buat bila belum ada (0600).
@@ -752,13 +820,42 @@ pub async fn run_remote(
     argv: &[String],
     timeout_secs: u64,
 ) -> Result<String> {
-    if argv.is_empty() {
-        return Err("argv kosong".into());
+    if argv.is_empty()
+        || argv.len() > 64
+        || argv.iter().any(|s| s.contains('\0') || s.len() > 16384)
+    {
+        return Err("Argumen cloud tidak valid".into());
     }
     let remote: Vec<String> = argv.iter().map(|a| shell_quote(a)).collect();
     let remote_command = remote.join(" ");
     if let Some(codespace) = &target.codespace {
         let token = load_github_token().await.ok();
+        let repo = match &target.codespace_repo {
+            Some(repo) => repo.clone(),
+            None => {
+                let api_path = format!("user/codespaces/{codespace}");
+                let output =
+                    gh_output(&["api", &api_path, "--jq", ".repository.full_name"], &token).await?;
+                gh_stdout(output, "Cari repo codespace")?
+            }
+        };
+        let selected;
+        let codespace = if codespace.is_empty() {
+            selected = match codespace_find(&repo, &token).await? {
+                Some(name) => name,
+                None => codespace_create(&repo, &token).await?,
+            };
+            selected.as_str()
+        } else {
+            codespace.as_str()
+        };
+        let name = repo
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+            .ok_or("Nama repo codespace tidak valid")?;
+        let workdir = shell_quote(&format!("/workspaces/{name}"));
+        let remote_command = format!("cd {workdir} && {remote_command}");
         let text = tokio::time::timeout(
             Duration::from_secs(timeout_secs),
             codespace_run(codespace, &remote_command, &token),
@@ -767,27 +864,28 @@ pub async fn run_remote(
         return Ok(text);
     }
     let host = format!("{}@{}", target.ssh_user, target.ssh_host);
-    let output = tokio::time::timeout(
-        Duration::from_secs(timeout_secs),
-        tokio::process::Command::new("ssh")
-            .args([
-                "-i",
-                target.key_path.to_str().ok_or("Jalur kunci SSH tidak valid")?,
-                "-p",
-                &target.ssh_port.to_string(),
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "StrictHostKeyChecking=accept-new",
-                "-o",
-                "ConnectTimeout=20",
-                &host,
-                &remote_command,
-            ])
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await??;
+    let mut command = tokio::process::Command::new("ssh");
+    command.args([
+        "-i",
+        target
+            .key_path
+            .to_str()
+            .ok_or("Jalur kunci SSH tidak valid")?,
+        "-p",
+        &target.ssh_port.to_string(),
+        "-o",
+        "IdentitiesOnly=yes",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        "ConnectTimeout=20",
+        "--",
+        &host,
+        &remote_command,
+    ]);
+    let output = crate::sandbox::capture(command, timeout_secs).await?;
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !stderr.is_empty() {
@@ -834,7 +932,10 @@ mod tests {
         assert_eq!(route(TaskLevel::Low, &on), Destination::Local);
         assert_eq!(route(TaskLevel::Medium, &on), Destination::CloudShell);
         assert_eq!(route(TaskLevel::High, &on), Destination::CloudRun);
-        assert_eq!(route(TaskLevel::High, &HybridState::Off), Destination::Local);
+        assert_eq!(
+            route(TaskLevel::High, &HybridState::Off),
+            Destination::Local
+        );
         assert_eq!(
             route(TaskLevel::High, &HybridState::Failed("x".into())),
             Destination::Local
@@ -849,10 +950,7 @@ mod tests {
             route(TaskLevel::Medium, &codespaces),
             Destination::Codespaces
         );
-        assert_eq!(
-            route(TaskLevel::High, &codespaces),
-            Destination::Codespaces
-        );
+        assert_eq!(route(TaskLevel::High, &codespaces), Destination::Codespaces);
         let target = codespaces.target().unwrap();
         assert_eq!(target.destination, Destination::Codespaces);
         assert_eq!(target.codespace.as_deref(), Some("cuddly-space-x"));

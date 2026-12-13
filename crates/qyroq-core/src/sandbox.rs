@@ -148,7 +148,17 @@ fn spawn_pipes(mut command: Command) -> Result<Process> {
     })
 }
 
-pub async fn output(mut command: Command, seconds: u64) -> Result<String> {
+pub async fn output(command: Command, seconds: u64) -> Result<String> {
+    let output = capture(command, seconds).await?;
+    Ok(format!(
+        "exit={}\n{}\n{}",
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    ))
+}
+
+pub async fn capture(mut command: Command, seconds: u64) -> Result<std::process::Output> {
     command.stderr(Stdio::piped());
     let mut process = spawn_pipes(command)?;
     process.child.stdin.take();
@@ -166,12 +176,7 @@ pub async fn output(mut command: Command, seconds: u64) -> Result<String> {
             if bytes.len()+errors.len()>OUTPUT_LIMIT{return Err::<_,crate::Error>("Output melampaui 64 KiB; proses dihentikan".into());}
         }
         let status = process.child.wait().await?;
-        Ok(format!(
-            "exit={}\n{}\n{}",
-            status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&bytes),
-            String::from_utf8_lossy(&errors)
-        ))
+        Ok(std::process::Output { status, stdout: bytes, stderr: errors })
     })
     .await
     .map_err(|_| "Perintah melewati timeout; proses dihentikan")??;

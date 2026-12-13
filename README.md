@@ -1,4 +1,4 @@
-# Qyroq Desktop 0.3.3 — native Rust GPU
+# Qyroq Desktop 0.3.7 — native Rust GPU
 
 Aplikasi agent desktop Linux amd64. UI menggunakan Iced/wgpu, pembentukan teks
 cosmic-text, layout panel Taffy dan ikon SVG. Tidak ada GTK, WebView, Electron,
@@ -77,6 +77,29 @@ langsung diterapkan. Lampiran saat ini berupa UTF-8, maksimum 8 berkas, 16 KiB p
 berkas dan 32 KiB pesan total; unggahan gambar belum tersedia.
 Alat berkas dibatasi pada berkas biasa sampai 256 KiB. Output terminal/Git
 dibatasi 64 KiB; perintah terminal mempunyai timeout 30 detik.
+
+## Hybrid
+
+Aktifkan Hybrid di composer dan pilih Codespaces atau Google Cloud Shell. Tugas
+medium dan high merutekan perintah terminal ke cloud. Codespaces menggunakan
+checkout repo yang dipilih. Alat berkas dan Git memakai workspace lokal, sehingga
+perubahan yang belum dikirim ke repo tidak otomatis tersedia di cloud.
+
+Codespaces menggunakan sesi GitHub CLI atau token di Secret Service dan kunci
+SSH khusus aplikasi. Koneksi dimulai ketika ada perintah cloud. Codespace baru
+memakai batas idle lima menit.
+
+Google Cloud Shell membutuhkan OAuth client Desktop di menu Hybrid. Untuk
+merutekan tugas high ke Cloud Run, jalankan Qyroq dengan
+`QYROQ_CLOUD_RUN_JOB=projects/PROJECT/locations/REGION/jobs/JOB`.
+Job harus sudah ada, memakai satu kontainer dengan entrypoint yang meneruskan
+argumen sebagai argv, dan memiliki proyek yang dibutuhkan di image atau volume.
+Akun OAuth perlu izin `run.jobs.runWithOverrides`, membaca operasi Cloud Run,
+dan membaca Cloud Logging. Request membatasi eksekusi ke satu task dan 120
+detik. Tanpa konfigurasi job, perintah pendek high tetap melalui Cloud Shell.
+
+Linux mencoba Vulkan dahulu dan beralih ke OpenGL bila inisialisasi grafis gagal.
+`WGPU_BACKEND` dapat diatur saat meluncurkan aplikasi.
 
 ## Glass dan kompositor
 

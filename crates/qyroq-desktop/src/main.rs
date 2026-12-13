@@ -43,9 +43,32 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
+    #[cfg(target_os = "linux")]
+    let prefer_vulkan = std::env::var_os("WGPU_BACKEND").is_none();
+    #[cfg(target_os = "linux")]
+    if prefer_vulkan {
+        // No other threads have been started before creating the UI.
+        unsafe { std::env::set_var("WGPU_BACKEND", "vulkan") };
+    }
     match ui::run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
+            #[cfg(target_os = "linux")]
+            if prefer_vulkan
+                && matches!(
+                    e.downcast_ref::<iced::Error>(),
+                    Some(iced::Error::GraphicsCreationFailed(_))
+                )
+                && let Ok(exe) = std::env::current_exe()
+            {
+                use std::os::unix::process::CommandExt;
+                eprintln!("Qyroq: Vulkan gagal; mencoba kembali dengan OpenGL.");
+                let error = std::process::Command::new(exe)
+                    .args(&arguments)
+                    .env("WGPU_BACKEND", "gl")
+                    .exec();
+                eprintln!("Qyroq: {error}");
+            }
             eprintln!("Qyroq: {e}");
             std::process::ExitCode::FAILURE
         }

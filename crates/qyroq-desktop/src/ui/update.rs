@@ -8,6 +8,7 @@ impl App {
     pub(super) fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Route(route) => {
+                self.show_workspace_panel(WorkspacePanel::Chat);
                 self.route = route;
                 self.agent_menu = None;
                 self.bubble_menu = None;
@@ -29,10 +30,10 @@ impl App {
                     self.agent_menu = None;
                     self.bubble_menu = None;
                     let _ = self.store.set_session_profile(id, self.profile_id);
+                    self.show_workspace_panel(WorkspacePanel::Chat);
                     self.session = id;
                     self.goal.clear();
                     self.actions.clear();
-                    self.live.clear();
                     self.renaming = None;
                     if let Err(e) = self.reload() {
                         self.status = e.to_string();
@@ -56,8 +57,7 @@ impl App {
                                 Some(agent) => agent.id,
                                 None => match self.store.create_session() {
                                     Ok(new) => {
-                                        self.agents =
-                                            self.store.sessions().unwrap_or_default();
+                                        self.agents = self.store.sessions().unwrap_or_default();
                                         new
                                     }
                                     Err(e) => {
@@ -68,7 +68,6 @@ impl App {
                             };
                             self.goal.clear();
                             self.actions.clear();
-                            self.live.clear();
                             if let Err(e) = self.reload() {
                                 self.status = e.to_string();
                             }
@@ -77,11 +76,8 @@ impl App {
                                 .iter()
                                 .find(|a| a.id == self.session)
                                 .and_then(|a| a.profile_id)
-                                && let Some(profile) = self
-                                    .profiles
-                                    .iter()
-                                    .find(|p| p.id == profile_id)
-                                    .cloned()
+                                && let Some(profile) =
+                                    self.profiles.iter().find(|p| p.id == profile_id).cloned()
                             {
                                 self.select_profile(&profile);
                             }
@@ -108,14 +104,14 @@ impl App {
                 self.agent_menu = None;
             }
             Message::SelectAgent(id) if !self.busy => {
+                self.show_workspace_panel(WorkspacePanel::Chat);
                 self.agent_menu = None;
                 self.bubble_menu = None;
                 let now = std::time::Instant::now();
                 let count = match self.agent_click_at {
                     Some((prev, at))
                         if prev == id
-                            && now.duration_since(at)
-                                < std::time::Duration::from_millis(600) =>
+                            && now.duration_since(at) < std::time::Duration::from_millis(600) =>
                     {
                         self.agent_click_count.saturating_add(1)
                     }
@@ -136,7 +132,6 @@ impl App {
                     self.renaming = None;
                     self.goal.clear();
                     self.actions.clear();
-                    self.live.clear();
                     if let Err(e) = self.reload() {
                         self.status = e.to_string();
                     }
@@ -161,9 +156,7 @@ impl App {
                     if !title.is_empty() {
                         match self.store.rename_session(id, &title) {
                             Ok(()) => {
-                                if let Some(agent) =
-                                    self.agents.iter_mut().find(|a| a.id == id)
-                                {
+                                if let Some(agent) = self.agents.iter_mut().find(|a| a.id == id) {
                                     agent.title = title;
                                 }
                             }
@@ -201,9 +194,8 @@ impl App {
                 if self.text_edit_allowed(target) {
                     let selected = self.text_content_mut(target).selection();
                     if let Some(selected) = selected {
-                        self.text_content_mut(target).perform(
-                            text_editor::Action::Edit(text_editor::Edit::Delete),
-                        );
+                        self.text_content_mut(target)
+                            .perform(text_editor::Action::Edit(text_editor::Edit::Delete));
                         return iced::clipboard::write(selected);
                     }
                 }
@@ -230,11 +222,10 @@ impl App {
             }
             Message::TextPasted(target, Some(text)) if !text.is_empty() => {
                 if self.text_edit_allowed(target) {
-                    self.text_content_mut(target).perform(
-                        text_editor::Action::Edit(text_editor::Edit::Paste(
+                    self.text_content_mut(target)
+                        .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
                             std::sync::Arc::new(text),
-                        )),
-                    );
+                        )));
                 }
             }
             Message::TextPasted(..) => {}
@@ -244,9 +235,11 @@ impl App {
                 self.text_content_mut(target)
                     .perform(text_editor::Action::SelectAll);
             }
-            Message::Copy(text) => {
+            Message::CopyBubble(index) => {
                 self.bubble_menu = None;
-                return iced::clipboard::write(text);
+                if let Some(bubble) = self.bubbles.get(index) {
+                    return iced::clipboard::write(bubble.raw.clone());
+                }
             }
             Message::BubbleEdit(index, action) => {
                 if matches!(
@@ -348,16 +341,6 @@ impl App {
                     return Task::none();
                 }
                 if !on {
-                    if let HybridState::OnCodespaces { codespace, .. } = &self.hybrid {
-                        let name = codespace.clone();
-                        self.hybrid = HybridState::Off;
-                        self.persist_hybrid();
-                        self.status = "Cloud Hybrid dimatikan · codespace dimatikan".into();
-                        return Task::perform(
-                            codespace_stop_task(name),
-                            Message::CodespaceStopped,
-                        );
-                    }
                     if self.hybrid.enabled() {
                         self.hybrid = HybridState::Off;
                         self.persist_hybrid();
@@ -370,8 +353,7 @@ impl App {
                         self.hybrid_popup = true;
                         return Task::none();
                     }
-                    return self
-                        .start_codespace_setup(self.hybrid_repo.trim().to_owned());
+                    return self.start_codespace_setup(self.hybrid_repo.trim().to_owned());
                 }
                 let stored_id = self
                     .store
@@ -385,15 +367,10 @@ impl App {
             }
             Message::HybridCloud(cloud) => {
                 self.hybrid_cloud = cloud;
-                let _ = self
-                    .store
-                    .set_setting("hybrid:cloud", &self.hybrid_cloud);
+                let _ = self.store.set_setting("hybrid:cloud", &self.hybrid_cloud);
             }
             Message::HybridRepo(repo) => self.hybrid_repo = repo,
             Message::HybridGithubToken(token) => self.hybrid_github_token = token,
-            Message::CodespaceStopped(Err(error)) => {
-                self.status = format!("Codespace tidak berhasil dimatikan: {error}");
-            }
             Message::HybridClientId(value) => self.hybrid_client_id = value,
             Message::HybridClientSecret(value) => self.hybrid_client_secret = value,
             Message::HybridConnect => {
@@ -414,31 +391,29 @@ impl App {
                 }
                 return self.start_hybrid_setup(client_id, Some(client_secret));
             }
-            Message::HybridSetup(result) => {
-                match result {
-                    Ok(state) => {
-                        let account = match &state {
-                            HybridState::On { account, .. }
-                            | HybridState::OnCodespaces { account, .. } => account.clone(),
-                            _ => String::new(),
-                        };
-                        self.hybrid = state;
-                        self.hybrid_popup = false;
-                        self.persist_hybrid();
-                        self.status = if account.is_empty() {
-                            "Cloud Hybrid aktif".into()
-                        } else {
-                            format!("Cloud Hybrid aktif · {account}")
-                        };
-                    }
-                    Err(error) => {
-                        self.hybrid = HybridState::Failed(error.clone());
-                        self.hybrid_popup = true;
-                        self.persist_hybrid();
-                        self.status = error;
-                    }
+            Message::HybridSetup(result) => match result {
+                Ok(state) => {
+                    let account = match &state {
+                        HybridState::On { account, .. }
+                        | HybridState::OnCodespaces { account, .. } => account.clone(),
+                        _ => String::new(),
+                    };
+                    self.hybrid = state;
+                    self.hybrid_popup = false;
+                    self.persist_hybrid();
+                    self.status = if account.is_empty() {
+                        "Cloud Hybrid aktif".into()
+                    } else {
+                        format!("Cloud Hybrid aktif · {account}")
+                    };
                 }
-            }
+                Err(error) => {
+                    self.hybrid = HybridState::Failed(error.clone());
+                    self.hybrid_popup = true;
+                    self.persist_hybrid();
+                    self.status = error;
+                }
+            },
             Message::Permission(approved) => {
                 if let Some((_, response)) = self.permission.take() {
                     let _ = response.send(approved);
@@ -582,6 +557,7 @@ impl App {
                     if let Err(e) = self.store.set_setting("workspace", &path.to_string_lossy()) {
                         self.status = e.to_string();
                     } else {
+                        self.show_workspace_panel(WorkspacePanel::Chat);
                         self.workspace = path;
                     }
                 }
@@ -672,25 +648,25 @@ impl App {
                 }
             }
             Message::Diff => {
-                let workspace = self.workspace.clone();
-                return Task::perform(
-                    async move {
-                        let mut command = tokio::process::Command::new("git");
-                        command
-                            .args(["diff", "--no-ext-diff", "--no-textconv"])
-                            .current_dir(workspace);
-                        qyroq_core::sandbox::output(command, 10)
-                            .await
-                            .map_err(|e| e.to_string())
-                    },
-                    Message::DiffResult,
-                );
+                let request = self.panel_request + 1;
+                self.show_workspace_panel(WorkspacePanel::Review {
+                    request,
+                    text: "Loading diff…".into(),
+                });
+                return Task::perform(tools::review(self.workspace.clone()), move |result| {
+                    Message::DiffResult(request, result)
+                });
             }
-            Message::DiffResult(result) => {
-                self.document_title = "Review".into();
-                self.diff = Some(result.unwrap_or_else(|e| e));
+            Message::DiffResult(id, result) => {
+                if let WorkspacePanel::Review { request, text } = &mut self.workspace_panel
+                    && *request == id
+                {
+                    *text = result.unwrap_or_else(|e| e);
+                }
             }
-            Message::Terminal => self.terminal = true,
+            Message::Terminal => {
+                self.show_workspace_panel(WorkspacePanel::Terminal);
+            }
             Message::TerminalEdit(action) => {
                 if matches!(action, text_editor::Action::Click(_)) {
                     self.terminal_menu = false;
@@ -722,22 +698,29 @@ impl App {
                 self.terminal_trim_history();
             }
             Message::OpenFile => {
-                return Task::perform(
-                    tools::open_file(self.workspace.clone()),
-                    Message::OpenedFile,
-                );
+                self.panel_request += 1;
+                let request = self.panel_request;
+                return Task::perform(tools::open_file(self.workspace.clone()), move |result| {
+                    Message::OpenedFile(request, result)
+                });
             }
-            Message::OpenedFile(Ok(Some((path, content)))) => {
-                self.document_title = path.to_string_lossy().into_owned();
-                self.diff = Some(content);
-            }
-            Message::OpenedFile(Err(error)) => {
-                self.document_title = "Open File".into();
-                self.diff = Some(error);
+            Message::OpenedFile(request, result) if request == self.panel_request => {
+                let (title, text) = match result {
+                    Ok(None) => return Task::none(),
+                    Ok(Some((path, text))) => {
+                        let text = if text.is_empty() {
+                            "(Empty file)".into()
+                        } else {
+                            text
+                        };
+                        (path.display().to_string(), text)
+                    }
+                    Err(error) => ("Open File".into(), error),
+                };
+                self.show_workspace_panel(WorkspacePanel::File { title, text });
             }
             Message::Dismiss => {
-                self.diff = None;
-                self.terminal = false;
+                self.show_workspace_panel(WorkspacePanel::Chat);
                 self.provider_dialog = false;
                 self.agent_menu = None;
                 self.bubble_menu = None;
@@ -777,17 +760,12 @@ impl App {
         client_id: String,
         client_secret: Option<String>,
     ) -> Task<Message> {
-        let _ = self
-            .store
-            .set_setting("hybrid:client_id", client_id.trim());
+        let _ = self.store.set_setting("hybrid:client_id", client_id.trim());
         self.hybrid = HybridState::Preparing;
         self.hybrid_popup = false;
         self.persist_hybrid();
         self.status = "Menyiapkan Cloud Hybrid…".into();
-        Task::perform(
-            hybrid_setup(client_id, client_secret),
-            Message::HybridSetup,
-        )
+        Task::perform(hybrid_setup(client_id, client_secret), Message::HybridSetup)
     }
     fn bind_agent_profile(&mut self) -> qyroq_core::Result<()> {
         self.store
@@ -914,7 +892,6 @@ impl App {
         self.run = Some(run);
         self.busy = true;
         self.actions.clear();
-        self.live.clear();
         self.live_markdown = markdown::Content::new();
         self.editor = text_editor::Content::new();
         self.attachments.clear();
@@ -955,16 +932,13 @@ impl App {
             },
             ..Default::default()
         };
-        // Cloud Hybrid: tugas medium/high yang hybrid-nya aktif dirutekan
-        // ke cloud; low dan hybrid yang mati tetap lokal (route() sudah
-        // mengembalikan Local untuk keduanya).
         let destination = qyroq_core::hybrid::route(level, &self.hybrid);
-        if destination != qyroq_core::hybrid::Destination::Local
-            && let Some(mut target) = self.hybrid.target()
-        {
+        if let Some(mut target) = self.hybrid.target() {
             target.destination = destination;
             options.hybrid = Some(target);
-            self.status = format!("Routing ke cloud ({level})…");
+            if destination != qyroq_core::hybrid::Destination::Local {
+                self.status = format!("Routing ke cloud ({level})…");
+            }
         }
         std::thread::spawn(move || {
             let result = (|| -> qyroq_core::Result<_> {
@@ -1016,7 +990,6 @@ impl App {
         for event in events {
             match event {
                 Event::Delta(delta) => {
-                    self.live.push_str(&delta);
                     self.live_markdown.push_str(&delta);
                 }
                 Event::Progress(progress) => {
@@ -1052,7 +1025,6 @@ impl App {
                             e.to_string()
                         }
                     };
-                    self.live.clear();
                     self.live_markdown = markdown::Content::new();
                     if let Err(e) = self.reload() {
                         self.status = e.to_string();
@@ -1072,6 +1044,12 @@ impl App {
         }
         iced::widget::operation::snap_to_end("chat-feed")
     }
+    fn show_workspace_panel(&mut self, panel: WorkspacePanel) {
+        self.panel_request += 1;
+        self.workspace_panel = panel;
+        self.terminal_menu = false;
+    }
+
     fn close(&mut self) -> Task<Message> {
         if self.busy {
             self.closing = true;
@@ -1106,30 +1084,15 @@ async fn codespace_setup(repo: String, token: String) -> Result<HybridState, Str
     hybrid::repo_check(&repo, &token).await.map_err(|_| {
         format!("Repo {repo} tidak ditemukan atau tidak bisa diakses. Buat dulu repo privatnya di GitHub.")
     })?;
-    let codespace = match hybrid::codespace_find(&repo, &token)
+    let codespace = hybrid::codespace_find(&repo, &token)
         .await
         .map_err(|e| e.to_string())?
-    {
-        Some(name) => name,
-        None => hybrid::codespace_create(&repo, &token)
-            .await
-            .map_err(|e| e.to_string())?,
-    };
-    hybrid::codespace_run(&codespace, "echo ok", &token)
-        .await
-        .map_err(|e| e.to_string())?;
+        .unwrap_or_default();
     Ok(HybridState::OnCodespaces {
         account,
         repo,
         codespace,
     })
-}
-
-async fn codespace_stop_task(name: String) -> Result<(), String> {
-    let token = qyroq_core::hybrid::load_github_token().await.ok();
-    qyroq_core::hybrid::codespace_stop(&name, &token)
-        .await
-        .map_err(|e| e.to_string())
 }
 
 async fn hybrid_setup(
@@ -1166,9 +1129,7 @@ async fn hybrid_setup(
             .unwrap_or_else(|_| "Google".into());
         let key_path = hybrid::ensure_ssh_key()?;
         let public = hybrid::public_key()?;
-        hybrid::start_environment(&access).await?;
-        hybrid::add_public_key(&access, &public).await?;
-        let env = hybrid::get_environment(&access).await?;
+        let env = hybrid::start_environment(&access, &public).await?;
         let host = env
             .ssh_host
             .ok_or("Cloud Shell tidak mengembalikan alamat SSH")?;
@@ -1242,9 +1203,10 @@ impl App {
         }
         self.terminal_editor
             .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
-        self.terminal_editor.perform(text_editor::Action::Edit(
-            text_editor::Edit::Paste(std::sync::Arc::new(text.to_owned())),
-        ));
+        self.terminal_editor
+            .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                std::sync::Arc::new(text.to_owned()),
+            )));
     }
 
     fn terminal_trim_history(&mut self) {
