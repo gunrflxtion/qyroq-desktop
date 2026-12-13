@@ -611,14 +611,17 @@ pub async fn codespace_create(repo: &str, token: &Option<String>) -> Result<Stri
     Err("Codespace masih dibuat setelah 5 menit; geser on lagi untuk memakai yang sudah ada".into())
 }
 
-/// Menjalankan perintah di codespace lewat `gh codespace ssh -c`.
+/// Menjalankan perintah di codespace lewat `gh codespace ssh -- <perintah>`.
+/// (Perintah HARUS setelah `--`: flag `-c` di gh artinya --codespace/nama,
+/// bukan perintah; memakai `-c <perintah>` membuat gh mengira perintah itu
+/// nama codespace dan gagal 404.)
 pub async fn codespace_run(
     codespace: &str,
     command: &str,
     token: &Option<String>,
 ) -> Result<String> {
     let output = gh_output(
-        &["codespace", "ssh", "--codespace", codespace, "-c", command],
+        &["codespace", "ssh", "--codespace", codespace, "--", command],
         token,
     )
     .await?;
