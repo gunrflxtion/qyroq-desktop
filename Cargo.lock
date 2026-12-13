@@ -3044,7 +3044,7 @@ dependencies = [
 
 [[package]]
 name = "qyroq-core"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -3060,7 +3060,7 @@ dependencies = [
 
 [[package]]
 name = "qyroq-desktop"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "arboard",
  "dark-light",

@@ -3,7 +3,7 @@ members = ["crates/qyroq-core", "crates/qyroq-desktop"]
 resolver = "2"
 
 [workspace.package]
-version = "0.3.5"
+version = "0.3.6"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT"
