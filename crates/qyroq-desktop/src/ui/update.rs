@@ -176,7 +176,74 @@ impl App {
                 self.agent_click_count = 0;
                 self.renaming = None;
             }
-            Message::Editor(action) => self.editor.perform(action),
+            Message::Editor(action) => {
+                if matches!(action, text_editor::Action::Click(_)) {
+                    self.editor_menu = false;
+                }
+                self.editor.perform(action);
+            }
+            Message::TextMenu(target, open) => {
+                self.editor_menu = matches!(target, TextTarget::Composer) && open;
+                self.terminal_menu = matches!(target, TextTarget::Terminal) && open;
+                self.agent_menu = None;
+                self.bubble_menu = None;
+            }
+            Message::TextCopy(target) => {
+                self.editor_menu = false;
+                self.terminal_menu = false;
+                if let Some(selected) = self.text_content(target).selection() {
+                    return iced::clipboard::write(selected);
+                }
+            }
+            Message::TextCut(target) => {
+                self.editor_menu = false;
+                self.terminal_menu = false;
+                if self.text_edit_allowed(target) {
+                    let selected = self.text_content_mut(target).selection();
+                    if let Some(selected) = selected {
+                        self.text_content_mut(target).perform(
+                            text_editor::Action::Edit(text_editor::Edit::Delete),
+                        );
+                        return iced::clipboard::write(selected);
+                    }
+                }
+            }
+            Message::TextPaste(target) => {
+                self.editor_menu = false;
+                self.terminal_menu = false;
+                // NOTE: iced::clipboard::read() never resolves in this VM
+                // (the oneshot Task produces no message), so read the
+                // clipboard directly with arboard on a blocking thread.
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(|| {
+                            arboard::Clipboard::new()
+                                .and_then(|mut clipboard| clipboard.get_text())
+                                .ok()
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    },
+                    move |text| Message::TextPasted(target, text),
+                );
+            }
+            Message::TextPasted(target, Some(text)) if !text.is_empty() => {
+                if self.text_edit_allowed(target) {
+                    self.text_content_mut(target).perform(
+                        text_editor::Action::Edit(text_editor::Edit::Paste(
+                            std::sync::Arc::new(text),
+                        )),
+                    );
+                }
+            }
+            Message::TextPasted(..) => {}
+            Message::TextSelectAll(target) => {
+                self.editor_menu = false;
+                self.terminal_menu = false;
+                self.text_content_mut(target)
+                    .perform(text_editor::Action::SelectAll);
+            }
             Message::Copy(text) => {
                 self.bubble_menu = None;
                 return iced::clipboard::write(text);
@@ -194,7 +261,10 @@ impl App {
                     bubble.editor.perform(action);
                 }
             }
-            Message::Send => return self.send(),
+            Message::Send => {
+                self.editor_menu = false;
+                return self.send();
+            }
             Message::Stop => {
                 if let Some(cancel) = &self.cancel {
                     let _ = cancel.send(true);
@@ -258,6 +328,15 @@ impl App {
                 ) {
                     self.status = e.to_string();
                 }
+            }
+            Message::HybridMenu(open) => {
+                self.model_popup = false;
+                self.access_popup = false;
+                self.hybrid_popup = open;
+                self.agent_menu = None;
+                self.bubble_menu = None;
+                self.editor_menu = false;
+                self.terminal_menu = false;
             }
             Message::HybridSwitch(on) => {
                 self.hybrid_popup = false;
@@ -613,6 +692,9 @@ impl App {
             }
             Message::Terminal => self.terminal = true,
             Message::TerminalEdit(action) => {
+                if matches!(action, text_editor::Action::Click(_)) {
+                    self.terminal_menu = false;
+                }
                 let editing = action.is_edit();
                 if editing && (self.terminal_busy || !self.terminal_in_input_zone()) {
                     // History is read-only, and no typing while a command runs.
@@ -659,6 +741,8 @@ impl App {
                 self.provider_dialog = false;
                 self.agent_menu = None;
                 self.bubble_menu = None;
+                self.editor_menu = false;
+                self.terminal_menu = false;
             }
             Message::Tests if !self.busy => {
                 self.editor = text_editor::Content::with_text(
@@ -1108,6 +1192,27 @@ async fn hybrid_setup(
 
 impl App {
     const TERMINAL_PROMPT: &str = "$ ";
+
+    fn text_content(&self, target: TextTarget) -> &text_editor::Content {
+        match target {
+            TextTarget::Composer => &self.editor,
+            TextTarget::Terminal => &self.terminal_editor,
+        }
+    }
+
+    fn text_content_mut(&mut self, target: TextTarget) -> &mut text_editor::Content {
+        match target {
+            TextTarget::Composer => &mut self.editor,
+            TextTarget::Terminal => &mut self.terminal_editor,
+        }
+    }
+
+    fn text_edit_allowed(&self, target: TextTarget) -> bool {
+        match target {
+            TextTarget::Composer => true,
+            TextTarget::Terminal => !self.terminal_busy && self.terminal_in_input_zone(),
+        }
+    }
 
     fn terminal_last_line(&self) -> String {
         self.terminal_editor

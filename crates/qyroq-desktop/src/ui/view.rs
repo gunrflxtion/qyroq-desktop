@@ -593,6 +593,11 @@ impl App {
             .size(14)
             .padding(2)
             .style(theme::editor);
+        let input = container(
+            mouse_area(input)
+                .on_right_press(Message::TextMenu(TextTarget::Composer, true)),
+        )
+        .width(Length::Fill);
         let center = layout::columns(self.width, self.left, self.right, false).center;
         let project = self
             .workspace
@@ -629,17 +634,24 @@ impl App {
                 self.access_popup.then(|| self.access_menu())
             ),
             crate::popover::access(
-                widget::toggler(
-                    matches!(
+                button(centered_dropdown(
+                    if matches!(
                         self.hybrid,
-                        HybridState::On { .. } | HybridState::Preparing
-                    ),
-                )
-                .label("Hybrid")
-                .size(14)
-                .text_size(10)
+                        HybridState::On { .. }
+                            | HybridState::OnCodespaces { .. }
+                            | HybridState::Preparing
+                    ) {
+                        "Hybrid ✓".to_string()
+                    } else {
+                        "Hybrid".to_string()
+                    },
+                    10.,
+                ))
+                .padding([3, 6])
                 .width(access_width)
-                .on_toggle(Message::HybridSwitch),
+                .height(24)
+                .style(theme::outlined)
+                .on_press(Message::HybridMenu(!self.hybrid_popup)),
                 self.hybrid_popup.then(|| self.hybrid_menu())
             ),
             button(centered_dropdown(name, 10.))
@@ -679,6 +691,9 @@ impl App {
         .spacing(6)
         .align_y(alignment::Vertical::Center);
         let mut body = column![input].spacing(8);
+        if self.editor_menu {
+            body = body.push(self.text_menu(TextTarget::Composer));
+        }
         if !self.attachments.is_empty() {
             let mut files = row![].spacing(5);
             for (index, path) in self.attachments.iter().enumerate() {
@@ -820,13 +835,25 @@ impl App {
     }
     fn hybrid_menu(&self) -> Element<'_, Message> {
         let t = self.tokens();
-        let mut col = column![].spacing(8);
+        let mut col = column![
+            widget::toggler(matches!(
+                self.hybrid,
+                HybridState::On { .. }
+                    | HybridState::OnCodespaces { .. }
+                    | HybridState::Preparing
+            ))
+            .label("Hybrid")
+            .size(14)
+            .text_size(11)
+            .on_toggle(Message::HybridSwitch),
+        ]
+        .spacing(8);
         match &self.hybrid {
             HybridState::On { account, project, .. } => {
                 col = col.push(text(format!("Hybrid aktif · {account}")).size(12));
                 col = col.push(text(format!("Project: {project}")).size(11).color(t.muted));
                 col = col.push(
-                    text("Tugas medium/high dirutekan ke cloud. Geser switch Hybrid ke off untuk mematikan.")
+                    text("Tugas medium/high dirutekan ke cloud. Geser switch di atas ke off untuk mematikan.")
                         .size(11)
                         .color(t.muted),
                 );
@@ -843,7 +870,7 @@ impl App {
                         .color(t.muted),
                 );
                 col = col.push(
-                    text("Tugas medium/high dirutekan ke codespace. Geser switch Hybrid ke off untuk mematikan codespace.")
+                    text("Tugas medium/high dirutekan ke codespace. Geser switch di atas ke off untuk mematikan codespace.")
                         .size(11)
                         .color(t.muted),
                 );
@@ -980,6 +1007,30 @@ impl App {
                 .color(t.muted),
         ]
         .spacing(8)
+        .into()
+    }
+    /// Menu klik kanan untuk kolom teks (Cut / Copy / Paste / Select All),
+    /// dipakai kolom chat dan terminal.
+    pub(super) fn text_menu(&self, target: TextTarget) -> Element<'_, Message> {
+        let item = |label: &'static str, msg: Message| {
+            button(text(label).size(11))
+                .style(theme::quiet)
+                .width(Length::Fill)
+                .padding([4, 8])
+                .on_press(msg)
+        };
+        container(
+            column![
+                item("Cut", Message::TextCut(target)),
+                item("Copy", Message::TextCopy(target)),
+                item("Paste", Message::TextPaste(target)),
+                item("Select All", Message::TextSelectAll(target)),
+            ]
+            .spacing(2),
+        )
+        .width(160)
+        .padding(4)
+        .style(theme::panel)
         .into()
     }
     fn inspector(&self) -> Element<'_, Message> {

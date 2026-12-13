@@ -5,7 +5,7 @@ use crate::{
 };
 use iced::{
     Element, Font, Length, alignment,
-    widget::{self, Space, button, column, container, pick_list, row, scrollable, text, text_input},
+    widget::{self, Space, button, column, container, mouse_area, pick_list, row, scrollable, text, text_input},
 };
 
 impl App {
@@ -50,31 +50,44 @@ impl App {
             .spacing(14)
             .into()
         } else if self.terminal {
-            column![
+            let editor = container(
+                mouse_area(
+                    widget::text_editor(&self.terminal_editor)
+                        .on_action(Message::TerminalEdit)
+                        .key_binding(|key| {
+                            if key.key
+                                == iced::keyboard::Key::Named(
+                                    iced::keyboard::key::Named::Enter,
+                                )
+                                && (key.modifiers.is_empty() || key.modifiers.command())
+                            {
+                                Some(text_editor::Binding::Custom(Message::RunCommand))
+                            } else {
+                                text_editor::Binding::from_key_press(key)
+                            }
+                        })
+                        .height(Length::Fill)
+                        .size(12)
+                        .font(Font::MONOSPACE)
+                        .padding(10)
+                        .style(theme::editor),
+                )
+                .on_right_press(Message::TextMenu(TextTarget::Terminal, true)),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill);
+            let mut col = column![
                 self.dialog_header("Terminal"),
                 text(self.workspace.to_string_lossy().into_owned())
                     .size(11)
                     .color(self.tokens().muted),
-                widget::text_editor(&self.terminal_editor)
-                    .on_action(Message::TerminalEdit)
-                    .key_binding(|key| {
-                        if key.key
-                            == iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter)
-                            && (key.modifiers.is_empty() || key.modifiers.command())
-                        {
-                            Some(text_editor::Binding::Custom(Message::RunCommand))
-                        } else {
-                            text_editor::Binding::from_key_press(key)
-                        }
-                    })
-                    .height(Length::Fill)
-                    .size(12)
-                    .font(Font::MONOSPACE)
-                    .padding(10)
-                    .style(theme::editor)
+                editor,
             ]
-            .spacing(14)
-            .into()
+            .spacing(14);
+            if self.terminal_menu {
+                col = col.push(self.text_menu(TextTarget::Terminal));
+            }
+            col.into()
         } else if self.provider_dialog {
             let t = self.tokens();
             let provider = pick_list(Service::ALL, Some(self.service), Message::Service)

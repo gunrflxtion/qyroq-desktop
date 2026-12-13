@@ -13,6 +13,7 @@ qyroq-core = { path = "crates/qyroq-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "time", "net", "sync", "macros", "process", "io-util", "fs"] }
+arboard = "3.7"
 libc = "0.2"
 sha2 = "0.10"
 rusqlite = "0.38"

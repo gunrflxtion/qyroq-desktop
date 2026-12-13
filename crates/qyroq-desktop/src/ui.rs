@@ -118,6 +118,12 @@ pub struct ModelChoice {
     profile: u64,
     model: String,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextTarget {
+    Composer,
+    Terminal,
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     Route(Route),
@@ -134,6 +140,12 @@ pub enum Message {
     RenameCommit,
     RenameCancel,
     Editor(text_editor::Action),
+    TextMenu(TextTarget, bool),
+    TextCut(TextTarget),
+    TextCopy(TextTarget),
+    TextPaste(TextTarget),
+    TextSelectAll(TextTarget),
+    TextPasted(TextTarget, Option<String>),
     Send,
     Copy(String),
     BubbleEdit(usize, text_editor::Action),
@@ -145,6 +157,7 @@ pub enum Message {
     AccessMenu(bool),
     Access(AccessMode),
     HybridSwitch(bool),
+    HybridMenu(bool),
     HybridCloud(String),
     HybridRepo(String),
     HybridGithubToken(String),
@@ -237,6 +250,7 @@ pub struct App {
     agent_click_count: u8,
     bubbles: Vec<Bubble>,
     editor: text_editor::Content,
+    editor_menu: bool,
     route: Route,
     left: bool,
     right: bool,
@@ -268,6 +282,7 @@ pub struct App {
     provider_dialog: bool,
     terminal: bool,
     terminal_editor: text_editor::Content,
+    terminal_menu: bool,
     terminal_busy: bool,
     document_title: String,
     level: Level,
@@ -379,6 +394,7 @@ impl App {
             agent_click_count: 0,
             bubbles,
             editor: text_editor::Content::new(),
+            editor_menu: false,
             route: Route::Chat,
             left,
             right,
@@ -410,6 +426,7 @@ impl App {
             provider_dialog: false,
             terminal: false,
             terminal_editor,
+            terminal_menu: false,
             terminal_busy: false,
             document_title: "Review".into(),
             level,
@@ -1029,6 +1046,108 @@ mod tests {
         assert!(!app.terminal_busy);
         assert!(app.terminal_editor.text().ends_with("$ "));
         assert!(app.terminal_editor.text().contains("halo-term"));
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hybrid_column_button_opens_popover_without_switching() {
+        let root = std::env::temp_dir().join(format!(
+            "qyroq-hybrid-column-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let database = root.join("qyroq.db");
+        let store = Store::open(&database).unwrap();
+        let mut app = App::new(store, database.clone(), Instant::now()).unwrap();
+        assert!(matches!(app.hybrid, HybridState::Off));
+        // The Hybrid column button only opens the popover; it does not switch.
+        let _ = app.update(Message::HybridMenu(true));
+        assert!(app.hybrid_popup);
+        assert!(matches!(app.hybrid, HybridState::Off));
+        // Flipping the switch inside the popover without credentials keeps the
+        // popover open on the setup form.
+        let _ = app.update(Message::HybridSwitch(true));
+        assert!(app.hybrid_popup);
+        assert!(matches!(app.hybrid, HybridState::Off));
+        let _ = app.update(Message::HybridMenu(false));
+        assert!(!app.hybrid_popup);
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn composer_text_menu_cut_copy_paste_select_all() {
+        let root = std::env::temp_dir().join(format!(
+            "qyroq-text-menu-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let database = root.join("qyroq.db");
+        let store = Store::open(&database).unwrap();
+        let mut app = App::new(store, database.clone(), Instant::now()).unwrap();
+        app.editor = text_editor::Content::with_text("hello world");
+        // Right-click opens the menu.
+        let _ = app.update(Message::TextMenu(TextTarget::Composer, true));
+        assert!(app.editor_menu);
+        assert!(!app.terminal_menu);
+        // Select All selects the whole text.
+        let _ = app.update(Message::TextSelectAll(TextTarget::Composer));
+        assert!(!app.editor_menu);
+        assert_eq!(app.editor.selection().as_deref(), Some("hello world"));
+        // Copy leaves the text untouched.
+        let _ = app.update(Message::TextCopy(TextTarget::Composer));
+        assert_eq!(app.editor.text(), "hello world");
+        // Cut removes the selection (the clipboard write itself is a task).
+        let _ = app.update(Message::TextCut(TextTarget::Composer));
+        assert_eq!(app.editor.text(), "");
+        // Paste inserts at the cursor.
+        let _ = app.update(Message::TextPasted(
+            TextTarget::Composer,
+            Some("halo".to_string()),
+        ));
+        assert_eq!(app.editor.text(), "halo");
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn terminal_text_menu_paste_respects_input_zone() {
+        let root = std::env::temp_dir().join(format!(
+            "qyroq-terminal-menu-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let database = root.join("qyroq.db");
+        let store = Store::open(&database).unwrap();
+        let mut app = App::new(store, database.clone(), Instant::now()).unwrap();
+        assert_eq!(app.terminal_editor.text(), "$ ");
+        // Paste at the prompt is accepted.
+        let _ = app.update(Message::TextMenu(TextTarget::Terminal, true));
+        assert!(app.terminal_menu);
+        let _ = app.update(Message::TextPasted(
+            TextTarget::Terminal,
+            Some("echo hi".to_string()),
+        ));
+        assert_eq!(app.terminal_editor.text(), "$ echo hi");
+        // Move to the start of the line: paste there is dropped.
+        let _ = app.update(Message::TerminalEdit(text_editor::Action::Move(
+            text_editor::Motion::Home,
+        )));
+        let _ = app.update(Message::TextPasted(
+            TextTarget::Terminal,
+            Some("xx".to_string()),
+        ));
+        assert_eq!(app.terminal_editor.text(), "$ echo hi");
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
     }
