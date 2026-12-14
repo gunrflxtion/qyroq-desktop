@@ -489,9 +489,10 @@ impl App {
                 .unwrap_or_else(qyroq_core::integrations::BrowserSession::preferred),
         };
         let red_team = qyroq_core::red_team::RedTeam::load(&store)?;
+        let audit_left = red_team.seconds_left();
         let mut app = Self {
             red_team,
-            audit_left: red_team.seconds_left(),
+            audit_left,
             browser_session,
             store,
             database,

@@ -155,15 +155,26 @@ impl Browser {
         {
             return Ok(browser);
         }
+        // On first launch, bring the user's live Chrome sessions along by
+        // copying the Cookies file. Best effort: when Chrome is running or
+        // there is no live Cookies file, the dedicated profile just starts
+        // empty and the agent can import from Firefox instead.
+        if !profile.join("Default").join("Cookies").is_file() {
+            let _ = super::copy_chrome_cookies(&profile);
+        }
         let mut child =
             tokio::process::Command::new(installed(CHROME).ok_or("Chrome was not found.")?)
                 .arg(format!("--user-data-dir={}", profile.display()))
                 .args([
                     "--remote-debugging-port=0",
+                    "--remote-debugging-address=127.0.0.1",
                     "--no-first-run",
                     "--no-default-browser-check",
-                    "about:blank",
+                    "--disable-extensions",
+                    "--disable-background-networking",
                 ])
+                .args(super::chrome_root_args())
+                .arg("about:blank")
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -174,8 +185,26 @@ impl Browser {
         for _ in 0..60 {
             tokio::time::sleep(Duration::from_millis(200)).await;
             if let Ok(data) = tokio::fs::read_to_string(&endpoint).await
-                && let Ok(browser) = Self::connect_chrome(&data).await
+                && let Ok(mut browser) = Self::connect_chrome(&data).await
             {
+                // First launch of this profile: bring the user's Firefox
+                // sign-ins along. This runs once, outside the agent's tool
+                // calls, so the session is simply there when the agent
+                // browses. Best effort; a missing Firefox profile is fine.
+                let marker = profile.join(".firefox-cookies-imported");
+                if !marker.is_file() {
+                    let mut import_result: Result<usize> = Ok(0);
+                    if let Ok(firefox) = super::firefox_profile_dir()
+                        && let Ok(cookies) =
+                            super::read_firefox_cookies(&firefox, &[])
+                        && !cookies.is_empty()
+                    {
+                        import_result = browser.import_cookies(&cookies).await;
+                    }
+                    if import_result.is_ok() {
+                        let _ = std::fs::write(&marker, b"");
+                    }
+                }
                 return Ok(browser);
             }
         }
@@ -535,6 +564,7 @@ mod tests {
                             "--no-first-run",
                             "--no-default-browser-check",
                         ])
+                        .args(super::super::chrome_root_args())
                         .arg(format!("--user-data-dir={}", profile.display()));
                 }
                 let mut process = command.spawn()?;

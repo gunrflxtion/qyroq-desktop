@@ -371,8 +371,8 @@ impl App {
                 };
                 match mode.save(&self.store) {
                     Ok(()) => {
-                        self.red_team = mode;
                         self.audit_left = mode.seconds_left();
+                        self.red_team = mode;
                         self.general_status.clear();
                     }
                     Err(error) => self.general_status = error.to_string(),

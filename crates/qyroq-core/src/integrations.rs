@@ -377,8 +377,22 @@ pub async fn lsp(root: &Path, argv: &[String], call: &Call) -> Result<String> {
     Ok(serde_json::to_string(&result)?)
 }
 
+mod cookie_import;
 mod signed_browser;
+pub use cookie_import::{
+    CookieSource, ImportedCookie, copy_chrome_cookies, firefox_profile_dir, read_firefox_cookies,
+};
 pub use signed_browser::BrowserSession;
+
+/// Extra Chrome flags when running as root: Chrome refuses to run as root
+/// without `--no-sandbox`. Normal users keep the sandbox.
+pub(crate) fn chrome_root_args() -> &'static [&'static str] {
+    if unsafe { libc::getuid() } == 0 {
+        &["--no-sandbox"]
+    } else {
+        &[]
+    }
+}
 
 enum BrowserProtocol {
     Chrome { session: Option<String> },
@@ -429,6 +443,7 @@ impl Browser {
                 "--disable-extensions",
                 "--disable-background-networking",
             ])
+            .args(chrome_root_args())
             .arg(format!("--user-data-dir={}", directory.display()))
             .arg("about:blank")
             .env_clear()
@@ -632,7 +647,80 @@ impl Browser {
         Ok(())
     }
 
+    /// Set imported cookies into the running browser tab's cookie jar.
+    /// Chrome uses CDP `Network.setCookie`; Firefox uses BiDi
+    /// `storage.setCookie`. Returns how many cookies were set.
+    pub async fn import_cookies(&mut self, cookies: &[ImportedCookie]) -> Result<usize> {
+        if let BrowserProtocol::Chrome { .. } = &self.protocol {
+            // Network.setCookie works without enabling the domain, but enable
+            // it so the call is valid on every Chrome version.
+            let _ = self.call("Network.enable", json!({})).await;
+        }
+        let mut set = 0;
+        for cookie in cookies {
+            match &self.protocol {
+                BrowserProtocol::Chrome { .. } => {
+                    let mut params = json!({
+                        "name": cookie.name,
+                        "value": cookie.value,
+                        "domain": cookie.domain,
+                        "path": cookie.path,
+                        "secure": cookie.secure,
+                        "httpOnly": cookie.http_only,
+                    });
+                    if let Some(same_site) = &cookie.same_site {
+                        params["sameSite"] = json!(same_site);
+                    }
+                    if let Some(expires) = cookie.expires {
+                        params["expires"] = json!(expires);
+                    }
+                    self.call("Network.setCookie", params).await?;
+                    set += 1;
+                }
+                BrowserProtocol::Firefox { context } => {
+                    let context = context
+                        .as_deref()
+                        .ok_or("Firefox tab is unavailable")?;
+                    let mut value = json!({
+                        "name": cookie.name,
+                        "value": {"type": "string", "value": cookie.value},
+                        "domain": cookie.domain,
+                        "path": cookie.path,
+                        "secure": cookie.secure,
+                        "httpOnly": cookie.http_only,
+                        "size": cookie.name.len() + cookie.value.len(),
+                    });
+                    if let Some(same_site) = &cookie.same_site {
+                        value["sameSite"] = json!(same_site.to_ascii_lowercase());
+                    }
+                    if let Some(expires) = cookie.expires {
+                        value["expiry"] = json!(expires);
+                    }
+                    self.call(
+                        "storage.setCookie",
+                        json!({
+                            "cookie": value,
+                            "partition": {"type": "context", "context": context},
+                        }),
+                    )
+                    .await?;
+                    set += 1;
+                }
+            }
+        }
+        Ok(set)
+    }
+
     pub(crate) async fn approval_target(&mut self, call: &Call) -> Result<Value> {
+        if call.name == "browser.import_cookies" {
+            // Importing cookies acts on the cookie jar, not on a page, so no
+            // web page needs to be open for approval.
+            return Ok(json!({
+                "origin": call.arguments["source"].as_str().unwrap_or("firefox"),
+                "page": "Import sign-in cookies into the browser",
+                "element": null,
+            }));
+        }
         self.ensure_web_page().await?;
         let selector = serde_json::to_string(
             &matches!(call.name.as_str(), "browser.click" | "browser.type")
@@ -727,6 +815,39 @@ impl Browser {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
                 Err("No visible text appeared for the selected page or element.".into())
+            }
+            "browser.import_cookies" => {
+                let source = call.arguments["source"]
+                    .as_str()
+                    .and_then(CookieSource::from_name)
+                    .ok_or("Use source \"firefox\" to import cookies.")?;
+                let domains = call.arguments["domains"]
+                    .as_array()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let cookies = match source {
+                    CookieSource::Firefox => {
+                        let profile = cookie_import::firefox_profile_dir()?;
+                        cookie_import::read_firefox_cookies(&profile, &domains)?
+                    }
+                    CookieSource::Chrome => {
+                        return Err("Chrome cookies are imported automatically when the dedicated Chrome profile is first created (close Chrome first). Use source \"firefox\" to import from Firefox now.".into());
+                    }
+                };
+                if cookies.is_empty() {
+                    return Ok("No cookies matched the requested sites.".into());
+                }
+                let set = self.import_cookies(&cookies).await?;
+                Ok(format!(
+                    "Imported {set} sign-in cookies from {} into the browser.",
+                    source.label()
+                ))
             }
             "browser.click" | "browser.type" => {
                 self.ensure_web_page().await?;

@@ -60,7 +60,7 @@ impl Config {
 }
 
 pub async fn complete(config: Config, messages: Vec<Message>) -> Result<Reply> {
-    complete_with_system(config, messages, SYSTEM_PROMPT).await
+    complete_with_system(config, messages, SYSTEM_PROMPT, None).await
 }
 
 pub async fn api_key(provider: Provider) -> Result<String> {
@@ -139,8 +139,9 @@ pub async fn complete_with_system(
     config: Config,
     messages: Vec<Message>,
     system: &str,
+    red_team: Option<&crate::red_team::RedTeam>,
 ) -> Result<Reply> {
-    transport(config, messages, system, None, None, (0, &[])).await
+    transport(config, messages, system, None, None, (0, &[]), red_team).await
 }
 
 pub async fn stream(
@@ -155,6 +156,7 @@ pub async fn stream(
         Some(events),
         None,
         (0, &[]),
+        None,
     )
     .await
 }
@@ -164,8 +166,9 @@ pub async fn complete_with_effort(
     messages: Vec<Message>,
     system: &str,
     effort: Option<Effort>,
+    red_team: Option<&crate::red_team::RedTeam>,
 ) -> Result<Reply> {
-    complete_with_images(config, messages, system, effort, (0, &[])).await
+    complete_with_images(config, messages, system, effort, (0, &[]), red_team).await
 }
 
 pub(crate) async fn complete_with_images(
@@ -174,8 +177,9 @@ pub(crate) async fn complete_with_images(
     system: &str,
     effort: Option<Effort>,
     images: (usize, &[vision::ImageInput]),
+    red_team: Option<&crate::red_team::RedTeam>,
 ) -> Result<Reply> {
-    transport(config, messages, system, None, effort, images).await
+    transport(config, messages, system, None, effort, images, red_team).await
 }
 
 #[derive(Debug)]
@@ -233,6 +237,7 @@ async fn transport(
     events: Option<std::sync::mpsc::Sender<crate::agent::Event>>,
     effort: Option<Effort>,
     images: (usize, &[vision::ImageInput]),
+    red_team: Option<&crate::red_team::RedTeam>,
 ) -> Result<Reply> {
     config.validate()?;
     if config.provider == Provider::Demo {
@@ -241,11 +246,17 @@ async fn transport(
             input_tokens: 0, output_tokens: 0, metered: false,
         });
     }
+    let system = red_team
+        .map(|rt| rt.system_with_suffix(system))
+        .unwrap_or_else(|| system.to_owned());
     let mut context = vec![Message {
         role: "system".into(),
-        content: system.into(),
+        content: system.clone(),
     }];
     context.extend(messages);
+    if let Some(rt) = red_team {
+        rt.apply_prefill(&mut context);
+    }
     let ollama = config.provider == Provider::Ollama;
     let mut payload = if config.provider == Provider::Anthropic {
         json!({"model":config.model,"system":system,"messages":context.iter().skip(1).collect::<Vec<_>>(),"max_tokens":config.output_limit})
@@ -258,6 +269,16 @@ async fn transport(
     };
     vision::apply(config.provider, &mut payload, images.0, images.1)?;
     reasoning::apply(&config, effort, &mut payload);
+    // Red Team Mode: logit bias only applies to OpenAI-compatible payloads
+    // (Ollama/Anthropic/Gemini use different request shapes).
+    if let Some(rt) = red_team
+        && !matches!(
+            config.provider,
+            Provider::Anthropic | Provider::Gemini | Provider::Ollama
+        )
+    {
+        rt.apply_logit_bias(&mut payload);
+    }
     if events.is_some() && config.provider != Provider::Gemini {
         payload["stream"] = Value::Bool(true);
         if config.provider == Provider::OpenAi {

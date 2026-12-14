@@ -303,13 +303,11 @@ async fn ask(
     let mut retry_incomplete = true;
     loop {
         let audit = crate::red_team::RedTeam::load(store)?;
-        let annotated;
-        let system = if role == "executor" && audit.is_active() {
+        let red_team = if role == "executor" && audit.is_active() {
             audit.record(store, run)?;
-            annotated = format!("{system}\n\n{}", crate::red_team::SYSTEM_SUFFIX);
-            &annotated
+            Some(&audit)
         } else {
-            system
+            None
         };
         let reserve = ledger.reserve(config, &messages, system)?;
         let usage = store.reserve_usage(run, role, reserve.1)?;
@@ -319,6 +317,7 @@ async fn ask(
             system,
             ledger.options.effort,
             (ledger.image_turn, &ledger.options.images),
+            red_team,
         )
         .await;
         let reply = match result {
@@ -873,8 +872,8 @@ async fn execute(
         let ua = context.store.reserve_usage(run, "planner", a.1)?;
         let ub = context.store.reserve_usage(run, "reviewer", b.1)?;
         let (first, second) = tokio::join!(
-            provider::complete_with_system(small.clone(), messages.clone(), planner),
-            provider::complete_with_system(small, messages.clone(), reviewer)
+            provider::complete_with_system(small.clone(), messages.clone(), planner, None),
+            provider::complete_with_system(small, messages.clone(), reviewer, None)
         );
         let mut plans = vec![];
         let mut failure = None;
