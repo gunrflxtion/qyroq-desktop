@@ -19,7 +19,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         requests.append((self.path, payload))
         last = payload['messages'][-1]['content']
-        if last.startswith(('HASIL ALAT', 'Read Only:')):
+        if last.startswith(('TOOL RESULT', 'Read Only:')):
             decision = {'kind': 'done', 'summary': 'Access policy checked', 'success': True}
         else:
             decision = {'kind': 'tool', 'name': 'file.write', 'arguments': {'path': str(target), 'content': 'user-approved'}}
@@ -95,14 +95,14 @@ try:
             assert not target.exists()
             assert sql('SELECT state FROM runs ORDER BY id DESC LIMIT 1') == [('running',)]
             d.capture(ROOT / 'output/controls-permission.png')
-            d.click(950, 641)
+            d.approve_action()
             complete()
             assert target.read_text() == 'user-approved'
             target.unlink()
             send()
             time.sleep(.6)
-            d.click(840, 641)
-            complete()
+            d.approve_action(False)
+            wait_for(lambda: sql('SELECT state FROM runs ORDER BY id DESC LIMIT 1') == [('failed',)])
             assert not target.exists()
             access('Full', 705)
             d.click(1130, 152)
@@ -129,20 +129,20 @@ try:
             time.sleep(.2)
             d.capture(ROOT / 'output/controls-providers.png')
             picture = Image.open(ROOT / 'output/controls-providers.png').convert('RGB')
-            for y in [201, 279]:
+            for y in [234, 312]:
                 assert picture.getpixel((259, y)) != picture.getpixel((260, y))
                 assert picture.getpixel((739, y)) != picture.getpixel((740, y))
-            d.click(705, 633)
-            field(450, 435, 'first-edited')
-            d.click(800, 435)
-            d.click(700, 483)
+            d.click(629, 655)
+            d.capture(ROOT / 'output/controls-provider-edit.png')
+            field(500, 542, 'first-edited')
+            d.click(500, 503)
+            d.click(845, 620)
             wait_for(lambda: saved()[0]['model'] == 'first-edited')
             assert saved()[1]['model'] == 'mock-access-2'
-            d.click(690, 569)
-            field(450, 357, f'{url}/third/v1')
-            field(450, 435, 'third-provider')
-            d.click(800, 435)
-            d.click(700, 483)
+            field(450, 390, f'{url}/third/v1')
+            field(450, 468, 'third-provider')
+            d.click(450, 428)
+            d.click(706, 516)
             wait_for(lambda: len(saved()) == 3)
             assert saved()[0]['model'] == 'first-edited'
             assert saved()[1]['endpoint'] == f'{url}/2/v1'
@@ -151,9 +151,10 @@ try:
             d.click(880, 802)
             time.sleep(.2)
             d.capture(ROOT / 'output/controls-all-models.png')
-            d.click(790, 694)
+            d.click(750, 600)
             wait_for(lambda: sql("SELECT value FROM settings WHERE key='native:profile'") == [('2',)])
             send()
+            d.approve_action()
             complete()
             assert requests[-1][0] == '/2/v1/chat/completions'
             d.stop()

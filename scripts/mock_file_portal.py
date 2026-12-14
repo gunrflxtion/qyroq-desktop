@@ -41,7 +41,7 @@ def serve(selected, log):
             path = f"/org/freedesktop/portal/desktop/request/{sender[1:].replace('.', '_')}/{options['handle_token']}"
             request = Request(bus, path)
             self.requests.append(request)
-            log.write_text(json.dumps({'title': str(title), 'folder': bytes(options['current_folder']).rstrip(b'\0').decode()}))
+            log.write_text(json.dumps({'title': str(title), 'folder': bytes(options.get('current_folder', [])).rstrip(b'\0').decode()}))
             def respond():
                 request.Response(dbus.UInt32(0), {'uris': dbus.Array([selected.as_uri()], signature='s')})
                 return False

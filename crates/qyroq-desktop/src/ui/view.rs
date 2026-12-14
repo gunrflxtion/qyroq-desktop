@@ -4,12 +4,25 @@ use crate::{
     theme,
 };
 use iced::{
-    Border, Color, Element, Length, alignment,
+    Border, Color, Element, Font, Length, alignment,
     widget::{
         self, Space, button, column, container, mouse_area, pick_list, row, rule, scrollable, text,
         text_input,
     },
 };
+
+fn context_style(theme: &Theme) -> container::Style {
+    let mut style = theme::panel(theme);
+    let mut color = ThemeTokens::for_theme(theme).card;
+    color.a = 1.;
+    style.background = Some(color.into());
+    style.shadow = iced::Shadow {
+        color: Color::from_rgba(0., 0., 0., 0.28),
+        offset: iced::Vector::new(0., 3.),
+        blur_radius: 8.,
+    };
+    style
+}
 
 fn icon_button<'a>(icon: Icon, message: Message) -> iced::widget::Button<'a, Message> {
     button(icons::view(icon))
@@ -17,7 +30,7 @@ fn icon_button<'a>(icon: Icon, message: Message) -> iced::widget::Button<'a, Mes
         .style(theme::quiet)
         .on_press(message)
 }
-/// Isi tombol dropdown: label di tengah tombol, chevron tetap di kanan.
+/// Keep the dropdown label centered with its chevron on the right.
 fn centered_dropdown<'a>(label: String, size: f32) -> Element<'a, Message> {
     widget::stack![
         container(text(label).size(size))
@@ -35,14 +48,14 @@ fn centered_dropdown<'a>(label: String, size: f32) -> Element<'a, Message> {
     .height(Length::Fill)
     .into()
 }
-/// Isi menu klik kanan pada bubble chat: salin isi dan pilih semua teks.
+/// Copy and selection actions for a chat bubble.
 fn bubble_menu_items<'a>(index: usize) -> Element<'a, Message> {
     column![
         button(text("Copy").size(12))
             .width(Length::Fill)
             .padding([7, 10])
             .style(theme::quiet)
-            .on_press(Message::CopyBubble(index)),
+            .on_press(Message::CopyBubbleSelection(index)),
         button(text("Select All").size(12))
             .width(Length::Fill)
             .padding([7, 10])
@@ -200,6 +213,12 @@ impl App {
                 (Route::General, Icon::General, "General"),
                 (Route::Appearance, Icon::Appearance, "Appearance"),
                 (Route::Providers, Icon::Provider, "Providers"),
+                (Route::Mcp, Icon::Mcp, "MCP"),
+                (Route::Lsp, Icon::Lsp, "LSP"),
+                (Route::Automation, Icon::Automation, "Automation"),
+                (Route::Plugins, Icon::Mcp, "Plugins"),
+                (Route::CloudSync, Icon::Provider, "Cloud Sync"),
+                (Route::Browser, Icon::Provider, "Browser"),
             ] {
                 top = top.push(nav(
                     icon,
@@ -261,8 +280,7 @@ impl App {
                         ]
                         .spacing(4)
                         .align_y(alignment::Vertical::Center);
-                        // Tombol hapus hanya muncul saat kursor di atas baris,
-                        // supaya daftar tetap bersih.
+                        // Show delete only when the pointer is over the row.
                         if self.hovered_agent == Some(agent.id) {
                             inner = inner.push(
                                 button(text("×").size(14))
@@ -430,23 +448,7 @@ impl App {
                     row![Space::new().width(Length::Fill), copy],
                 ]
                 .spacing(4);
-                feed = feed.push(
-                    container(
-                        mouse_area(bubble_body).on_right_press(Message::BubbleMenu(Some(index))),
-                    )
-                    .width(Length::Fill),
-                );
-                if self.bubble_menu == Some(index) {
-                    feed = feed.push(
-                        row![
-                            Space::new().width(Length::Fill),
-                            container(bubble_menu_items(index))
-                                .width(160)
-                                .style(theme::panel),
-                        ]
-                        .align_y(alignment::Vertical::Center),
-                    );
-                }
+                feed = feed.push(self.bubble_context(index, bubble_body));
             } else {
                 let mut card = column![].spacing(12);
                 if !bubble.reasoning.is_empty() {
@@ -511,22 +513,50 @@ impl App {
                     row![Space::new().width(Length::Fill), copy],
                 ]
                 .spacing(4);
-                feed = feed.push(
-                    container(
-                        mouse_area(bubble_body).on_right_press(Message::BubbleMenu(Some(index))),
-                    )
-                    .width(Length::Fill),
-                );
-                if self.bubble_menu == Some(index) {
-                    feed = feed.push(
-                        container(bubble_menu_items(index))
-                            .width(160)
-                            .style(theme::panel),
-                    );
-                }
+                feed = feed.push(self.bubble_context(index, bubble_body));
             }
         }
-        if self.busy {
+        if let Some(request) = &self.permission {
+            use qyroq_core::agent::Approval;
+            feed =
+                feed.push(
+                    container(
+                        column![
+                            text(&request.title).size(15),
+                            request.scope.as_ref().map(|scope| text(scope).size(12)),
+                            container(
+                                scrollable(text(&request.details).font(Font::MONOSPACE).size(12))
+                                    .height(Length::Shrink)
+                            )
+                            .max_height(160.),
+                            row![
+                                Space::new().width(Length::Fill),
+                                button("Deny")
+                                    .width(100)
+                                    .padding([8, 18])
+                                    .style(theme::outlined)
+                                    .on_press(Message::Permission(request.id, Approval::Deny)),
+                                button("Allow")
+                                    .width(112)
+                                    .padding([8, 18])
+                                    .style(theme::primary)
+                                    .on_press(Message::Permission(request.id, Approval::Allow)),
+                                button("Always Allow This Action")
+                                    .padding([8, 18])
+                                    .style(theme::outlined)
+                                    .on_press_maybe(request.rememberable.then_some(
+                                        Message::Permission(request.id, Approval::Always)
+                                    )),
+                            ]
+                            .spacing(10),
+                        ]
+                        .spacing(12),
+                    )
+                    .padding([16, 20])
+                    .width(Length::Fill)
+                    .style(theme::panel),
+                );
+        } else if self.busy {
             let body: Element<'_, Message> = if self.live_markdown.items().is_empty() {
                 text("Agent is working…").color(t.muted).into()
             } else {
@@ -566,9 +596,17 @@ impl App {
             .id("chat-feed")
             .height(Length::Fill);
         let composer = self.composer();
+        let browser = (self.browser_session != qyroq_core::integrations::BrowserSession::Temporary)
+            .then(|| {
+                container(
+                    text(format!("Active browser: {}", self.browser_session.label())).size(12),
+                )
+                .center_x(Length::Fill)
+            });
         column![
             top,
             feed,
+            browser,
             container(composer).padding([14, 22]).center_x(Length::Fill)
         ]
         .height(Length::Fill)
@@ -591,10 +629,7 @@ impl App {
             .size(14)
             .padding(2)
             .style(theme::editor);
-        let input = container(
-            mouse_area(input).on_right_press(Message::TextMenu(TextTarget::Composer, true)),
-        )
-        .width(Length::Fill);
+        let input = self.text_context(TextTarget::Composer, container(input).width(Length::Fill));
         let center = layout::columns(self.width, self.left, self.right, false).center;
         let project = self
             .workspace
@@ -688,9 +723,6 @@ impl App {
         .spacing(6)
         .align_y(alignment::Vertical::Center);
         let mut body = column![input].spacing(8);
-        if self.editor_menu {
-            body = body.push(self.text_menu(TextTarget::Composer));
-        }
         if !self.attachments.is_empty() {
             let mut files = row![].spacing(5);
             for (index, path) in self.attachments.iter().enumerate() {
@@ -849,10 +881,10 @@ impl App {
             HybridState::On {
                 account, project, ..
             } => {
-                col = col.push(text(format!("Hybrid aktif · {account}")).size(12));
+                col = col.push(text(format!("Hybrid enabled · {account}")).size(12));
                 col = col.push(text(format!("Project: {project}")).size(11).color(t.muted));
                 col = col.push(
-                    text("Tugas medium/high dirutekan ke cloud. Geser switch di atas ke off untuk mematikan.")
+                    text("Medium and high workload tasks run in the cloud while Cloud Hybrid is enabled.")
                         .size(11)
                         .color(t.muted),
                 );
@@ -862,25 +894,25 @@ impl App {
                 repo,
                 codespace,
             } => {
-                col = col.push(text(format!("Hybrid aktif · {account}")).size(12));
+                col = col.push(text(format!("Hybrid enabled · {account}")).size(12));
                 col = col.push(
                     text(format!("Codespaces: {repo} / {codespace}"))
                         .size(11)
                         .color(t.muted),
                 );
                 col = col.push(
-                    text("Tugas medium/high dirutekan ke codespace. Geser switch di atas ke off untuk mematikan codespace.")
+                    text("Medium and high workload tasks run in the Codespace while Cloud Hybrid is enabled.")
                         .size(11)
                         .color(t.muted),
                 );
             }
             HybridState::Preparing => {
-                col = col.push(text("Menyiapkan Cloud Hybrid…").size(12));
+                col = col.push(text("Setting up Cloud Hybrid…").size(12));
                 col = col.push(
                     text(if self.hybrid_cloud == "codespaces" {
-                        "Membuat / menyalakan codespace…"
+                        "Starting the Codespace…"
                     } else {
-                        "Login Google diminta lewat pop-up browser."
+                        "Sign in to Google in your browser."
                     })
                     .size(11)
                     .color(t.muted),
@@ -888,7 +920,7 @@ impl App {
             }
             HybridState::Failed(error) => {
                 col = col.push(
-                    text(format!("Gagal: {error}"))
+                    text(format!("Failed: {error}"))
                         .size(12)
                         .color(Color::from_rgb8(248, 81, 73)),
                 );
@@ -896,9 +928,9 @@ impl App {
                 col = col.push(self.hybrid_connect_form());
             }
             HybridState::Off => {
-                col = col.push(text("Cloud Hybrid mati").size(12));
+                col = col.push(text("Cloud Hybrid disabled").size(12));
                 col = col.push(
-                    text("Tugas medium/high jalan lokal.")
+                    text("Medium and high workload tasks run locally.")
                         .size(11)
                         .color(t.muted),
                 );
@@ -923,7 +955,7 @@ impl App {
             })
             .into()
     }
-    /// Pilihan mesin cloud: Cloud Shell (Google) atau GitHub Codespaces.
+    /// Cloud Shell and Codespaces backend picker.
     fn cloud_picker(&self) -> Element<'_, Message> {
         let t = self.tokens();
         column![
@@ -955,27 +987,27 @@ impl App {
         let t = self.tokens();
         if self.hybrid_cloud == "codespaces" {
             return column![
-                text("Codespaces (sekali)").size(11).color(t.muted),
-                text_input("Repo GitHub (owner/nama)", &self.hybrid_repo)
+                text("Codespaces setup").size(11).color(t.muted),
+                text_input("GitHub repository (owner/name)", &self.hybrid_repo)
                     .on_input(Message::HybridRepo)
                     .padding(8)
                     .style(theme::input),
                 text_input(
-                    "GitHub PAT (opsional bila sudah gh auth login)",
+                    "GitHub token (optional if gh is authenticated)",
                     &self.hybrid_github_token,
                 )
                 .secure(true)
                 .on_input(Message::HybridGithubToken)
                 .padding(8)
                 .style(theme::input),
-                button("Hubungkan Codespaces")
+                button("Connect Codespaces")
                     .padding([7, 12])
                     .style(theme::primary)
                     .on_press_maybe(
                         (!self.hybrid_repo.trim().is_empty())
                             .then_some(Message::HybridConnect),
                     ),
-                text("Codespace gratis 120 core-hours/bulan (mesin 2 core). PAT classic butuh scope repo + codespace; disimpan di Secret Service, bukan di file.")
+                text("A classic GitHub token needs the repo and codespace scopes. Qyroq stores it in Secret Service.")
                     .size(10)
                     .color(t.muted),
             ]
@@ -983,7 +1015,7 @@ impl App {
             .into();
         }
         column![
-            text("Hubungkan Google (sekali)").size(11).color(t.muted),
+            text("Google setup").size(11).color(t.muted),
             text_input("OAuth client ID", &self.hybrid_client_id)
                 .on_input(Message::HybridClientId)
                 .padding(8)
@@ -993,7 +1025,7 @@ impl App {
                 .on_input(Message::HybridClientSecret)
                 .padding(8)
                 .style(theme::input),
-            button("Hubungkan Google")
+            button("Connect Google")
                 .padding([7, 12])
                 .style(theme::primary)
                 .on_press_maybe(
@@ -1001,15 +1033,100 @@ impl App {
                         && !self.hybrid_client_secret.trim().is_empty())
                     .then_some(Message::HybridConnect),
                 ),
-            text("Client ID & secret dibuat sekali di Google Cloud Console (aplikasi Desktop). Secret disimpan di Secret Service, bukan di file.")
+            text("Create a desktop OAuth client in Google Cloud Console. Qyroq stores the client secret in Secret Service.")
                 .size(10)
                 .color(t.muted),
         ]
         .spacing(8)
         .into()
     }
-    /// Menu klik kanan untuk kolom teks (Cut / Copy / Paste / Select All),
-    /// dipakai kolom chat dan terminal.
+    fn bubble_context<'a>(
+        &self,
+        index: usize,
+        base: impl Into<Element<'a, Message>>,
+    ) -> Element<'a, Message> {
+        crate::popover::context(
+            base,
+            (self.bubble_menu == Some(index)).then(|| {
+                container(bubble_menu_items(index))
+                    .width(160)
+                    .style(context_style)
+                    .into()
+            }),
+            Message::BubbleMenu(Some(index)),
+            Message::BubbleMenu(None),
+            self.context_point,
+        )
+    }
+
+    pub(super) fn text_context<'a>(
+        &'a self,
+        target: TextTarget,
+        base: impl Into<Element<'a, Message>>,
+    ) -> Element<'a, Message> {
+        let open = match target {
+            TextTarget::Composer => self.editor_menu,
+            TextTarget::Terminal => self.terminal_menu,
+        };
+        crate::popover::context(
+            base,
+            open.then(|| self.text_menu(target)),
+            Message::TextMenu(target, true),
+            Message::TextMenu(target, false),
+            self.context_point,
+        )
+    }
+
+    pub(super) fn field_context<'a>(
+        &'a self,
+        field: ProviderField,
+        in_dialog: bool,
+        base: impl Into<Element<'a, Message>>,
+    ) -> Element<'a, Message> {
+        if self.provider_dialog != in_dialog {
+            return base.into();
+        }
+        let menu = (self.field_menu == Some(field)).then(|| {
+            let item = |label: String, action: Option<Message>| {
+                button(text(label).size(12))
+                    .width(Length::Fill)
+                    .padding([6, 8])
+                    .style(theme::quiet)
+                    .on_press_maybe(action)
+            };
+            let mut items = column![].spacing(2);
+            if field == ProviderField::Service {
+                for service in Service::ALL {
+                    items = items.push(item(
+                        service.to_string(),
+                        (!self.saving).then_some(Message::Service(service)),
+                    ));
+                }
+            } else {
+                if field != ProviderField::Key {
+                    items = items.push(item("Copy field".into(), Some(Message::FieldCopy(field))));
+                }
+                items = items.push(item(
+                    "Replace with clipboard".into(),
+                    (!self.saving).then_some(Message::FieldPaste(field)),
+                ));
+            }
+            container(items)
+                .padding(4)
+                .width(185)
+                .style(context_style)
+                .into()
+        });
+        crate::popover::context(
+            base,
+            menu,
+            Message::FieldMenu(Some(field)),
+            Message::FieldMenu(None),
+            self.context_point,
+        )
+    }
+
+    /// Context menu for the composer and terminal.
     pub(super) fn text_menu(&self, target: TextTarget) -> Element<'_, Message> {
         let item = |label: &'static str, msg: Message| {
             button(text(label).size(11))
@@ -1018,18 +1135,18 @@ impl App {
                 .padding([4, 8])
                 .on_press(msg)
         };
+        let mut menu = column![].spacing(2);
+        if target == TextTarget::Composer {
+            menu = menu.push(item("Cut", Message::TextCut(target)));
+        }
         container(
-            column![
-                item("Cut", Message::TextCut(target)),
-                item("Copy", Message::TextCopy(target)),
-                item("Paste", Message::TextPaste(target)),
-                item("Select All", Message::TextSelectAll(target)),
-            ]
-            .spacing(2),
+            menu.push(item("Copy", Message::TextCopy(target)))
+                .push(item("Paste", Message::TextPaste(target)))
+                .push(item("Select All", Message::TextSelectAll(target))),
         )
         .width(160)
         .padding(4)
-        .style(theme::panel)
+        .style(context_style)
         .into()
     }
     fn inspector(&self) -> Element<'_, Message> {
@@ -1111,6 +1228,12 @@ impl App {
         let title = match self.route {
             Route::General => "General Settings",
             Route::Appearance => "Appearance",
+            Route::Mcp => "MCP",
+            Route::Lsp => "LSP",
+            Route::Automation => "Automation",
+            Route::Plugins => "Plugins",
+            Route::CloudSync => "Cloud Sync",
+            Route::Browser => "Browser",
             _ => "Providers",
         };
         let mut content = column![text(title).size(24), rule::horizontal(1)]
@@ -1126,7 +1249,11 @@ impl App {
                             Route::General
                         ))
                         .style(theme::pick_list_style)
-                        .width(220)
+                        .width(220),
+                        button("Clear saved approvals")
+                            .style(theme::outlined)
+                            .on_press(Message::ResetApprovals),
+                        text(&self.status).size(12)
                     ]
                     .spacing(9),
                 );
@@ -1203,8 +1330,29 @@ impl App {
                             .on_press(Message::Theme(mode)),
                     );
                 }
-                content = content.push(column![text("Theme").size(13), choices].spacing(12));
+                let transparency = self.transparency();
+                let transparency_control = column![
+                    row![
+                        text("Window Transparency").size(13),
+                        Space::new().width(Length::Fill),
+                        text(format!("{transparency}%")).size(12).color(t.secondary)
+                    ]
+                    .align_y(alignment::Vertical::Center),
+                    widget::slider(0..=100, transparency, Message::Transparency).step(1),
+                    text("0% is opaque.").size(11).color(t.muted)
+                ]
+                .spacing(8)
+                .max_width(480);
+                content = content
+                    .push(column![text("Theme").size(13), choices].spacing(12))
+                    .push(transparency_control);
             }
+            Route::Mcp => content = content.push(self.server_settings(servers::Server::Mcp)),
+            Route::Lsp => content = content.push(self.server_settings(servers::Server::Lsp)),
+            Route::Automation => content = content.push(self.automation_settings()),
+            Route::Plugins => content = content.push(self.plugin_settings()),
+            Route::CloudSync => content = content.push(self.cloud_settings()),
+            Route::Browser => content = content.push(self.browser_settings()),
             _ => {
                 let provider = pick_list(Service::ALL, Some(self.service), Message::Service)
                     .style(theme::pick_list_style)
@@ -1263,17 +1411,21 @@ impl App {
                     column![
                         text("Add Provider").size(16),
                         text("Provider"),
-                        provider,
+                        self.field_context(ProviderField::Service, false, provider),
                         text("API Key"),
-                        key,
+                        self.field_context(ProviderField::Key, false, key),
                         text("Endpoints"),
-                        text_input("https://api.example.com/v1", &self.endpoint)
-                            .on_input(|value| Message::EndpointAt(0, value))
-                            .padding(10)
-                            .style(theme::input)
-                            .width(Length::Fill),
+                        self.field_context(
+                            ProviderField::Endpoint,
+                            false,
+                            text_input("https://api.example.com/v1", &self.endpoint)
+                                .on_input(|value| Message::EndpointAt(0, value))
+                                .padding(10)
+                                .style(theme::input)
+                                .width(Length::Fill)
+                        ),
                         text("Model"),
-                        models,
+                        self.field_context(ProviderField::Model, false, models),
                         actions,
                         text(&self.status).size(12).color(t.muted)
                     ]

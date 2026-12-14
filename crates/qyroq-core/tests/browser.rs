@@ -53,7 +53,8 @@ async fn real_chrome_navigates_types_clicks_and_saves_png() {
         }
     });
     let result = async {
-        let mut browser = Browser::launch().await?;
+        let mut browser =
+            Browser::launch(std::env::var_os("QYROQ_TEST_WINDOWED_BROWSER").is_some()).await?;
         browser
             .execute(
                 &Call {

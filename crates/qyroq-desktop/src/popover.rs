@@ -8,6 +8,7 @@ struct Popover<'a> {
     base: Element<'a, Message>,
     menu: Option<Element<'a, Message>>,
     align_left: bool,
+    context: Option<(Message, Message, Point)>,
 }
 pub fn model<'a>(
     base: impl Into<Element<'a, Message>>,
@@ -17,6 +18,7 @@ pub fn model<'a>(
         base: base.into(),
         menu,
         align_left: false,
+        context: None,
     })
 }
 pub fn access<'a>(
@@ -27,6 +29,21 @@ pub fn access<'a>(
         base: base.into(),
         menu,
         align_left: true,
+        context: None,
+    })
+}
+pub fn context<'a>(
+    base: impl Into<Element<'a, Message>>,
+    menu: Option<Element<'a, Message>>,
+    open: Message,
+    close: Message,
+    point: Point,
+) -> Element<'a, Message> {
+    Element::new(Popover {
+        base: base.into(),
+        menu,
+        align_left: true,
+        context: Some((open, close, point)),
     })
 }
 impl Widget<Message, Theme, Renderer> for Popover<'_> {
@@ -99,6 +116,18 @@ impl Widget<Message, Theme, Renderer> for Popover<'_> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        if let Some((open, _, _)) = &self.context
+            && matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right))
+            )
+            && let Some(point) = cursor.position_over(layout.bounds())
+            && viewport.contains(point)
+        {
+            shell.publish(Message::ContextAt(Box::new(open.clone()), point));
+            shell.capture_event();
+            return;
+        }
         self.base.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -130,16 +159,28 @@ impl Widget<Message, Theme, Renderer> for Popover<'_> {
         &'a mut self,
         tree: &'a mut Tree,
         layout: Layout<'a>,
-        _: &Renderer,
-        _: &Rectangle,
+        renderer: &Renderer,
+        viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'a, Message, Theme, Renderer>> {
-        let menu = self.menu.as_mut()?;
+        let Some(menu) = self.menu.as_mut() else {
+            return self.base.as_widget_mut().overlay(
+                &mut tree.children[0],
+                layout,
+                renderer,
+                viewport,
+                translation,
+            );
+        };
         let b = layout.bounds();
         Some(overlay::Element::new(Box::new(Menu {
             content: menu,
             tree: &mut tree.children[1],
             align_left: self.align_left,
+            context: self
+                .context
+                .as_ref()
+                .map(|(_, close, point)| (close.clone(), *point + translation)),
             anchor: Rectangle {
                 x: b.x + translation.x,
                 y: b.y + translation.y,
@@ -153,6 +194,7 @@ struct Menu<'a, 'b> {
     tree: &'a mut Tree,
     anchor: Rectangle,
     align_left: bool,
+    context: Option<(Message, Point)>,
 }
 impl overlay::Overlay<Message, Theme, Renderer> for Menu<'_, '_> {
     fn layout(&mut self, renderer: &Renderer, bounds: Size) -> layout::Node {
@@ -162,13 +204,27 @@ impl overlay::Overlay<Message, Theme, Renderer> for Menu<'_, '_> {
             &layout::Limits::new(Size::ZERO, Size::new(260., (bounds.height - 24.).max(1.))),
         );
         let size = content.size();
-        let x = (if self.align_left {
-            self.anchor.x
+        let (x, y) = if let Some((_, point)) = &self.context {
+            (
+                point.x,
+                if point.y + size.height + 8. <= bounds.height {
+                    point.y
+                } else {
+                    point.y - size.height
+                },
+            )
         } else {
-            self.anchor.x + self.anchor.width - size.width
-        })
-        .clamp(8., (bounds.width - size.width - 8.).max(8.));
-        let y = (self.anchor.y - size.height - 8.).max(8.);
+            (
+                if self.align_left {
+                    self.anchor.x
+                } else {
+                    self.anchor.x + self.anchor.width - size.width
+                },
+                self.anchor.y - size.height - 8.,
+            )
+        };
+        let x = x.clamp(8., (bounds.width - size.width - 8.).max(8.));
+        let y = y.clamp(8., (bounds.height - size.height - 8.).max(8.));
         layout::Node::with_children(bounds, vec![content.move_to(Point::new(x, y))])
     }
     fn draw(
@@ -212,7 +268,11 @@ impl overlay::Overlay<Message, Theme, Renderer> for Menu<'_, '_> {
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
             ) && !cursor.is_over(child.bounds()))
         {
-            shell.publish(Message::ModelMenu(false));
+            shell.publish(
+                self.context
+                    .as_ref()
+                    .map_or(Message::ModelMenu(false), |(close, _)| close.clone()),
+            );
             shell.capture_event();
             return;
         }

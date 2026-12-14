@@ -6,10 +6,28 @@ use qyroq_core::{
 
 impl App {
     pub(super) fn update(&mut self, message: Message) -> Task<Message> {
+        let message = match message {
+            Message::ContextAt(message, point) => {
+                self.context_point = point;
+                self.agent_menu = None;
+                self.bubble_menu = None;
+                self.editor_menu = false;
+                self.terminal_menu = false;
+                self.field_menu = None;
+                *message
+            }
+            message => message,
+        };
         match message {
+            Message::Browser(action) => self.update_browser(action),
             Message::Route(route) => {
+                self.field_paste_id += 1;
+                self.field_menu = None;
                 self.show_workspace_panel(WorkspacePanel::Chat);
                 self.route = route;
+                if route == Route::Automation {
+                    self.load_automations();
+                }
                 self.agent_menu = None;
                 self.bubble_menu = None;
             }
@@ -83,7 +101,7 @@ impl App {
                             }
                             let _ = self.refresh_choices();
                         }
-                        self.status = "Agent dihapus".into();
+                        self.status = "Agent deleted".into();
                     }
                     Err(e) => self.status = e.to_string(),
                 }
@@ -181,59 +199,115 @@ impl App {
                 self.agent_menu = None;
                 self.bubble_menu = None;
             }
+            Message::FieldMenu(field) => self.field_menu = field,
+            Message::FieldCopy(field) => {
+                self.field_menu = None;
+                let value = match field {
+                    ProviderField::Endpoint => self.endpoint.clone(),
+                    ProviderField::Model => self.model.clone(),
+                    ProviderField::Key | ProviderField::Service => return Task::none(),
+                };
+                return iced::clipboard::write(value);
+            }
+            Message::FieldPaste(field) if !self.saving => {
+                self.field_menu = None;
+                self.field_paste_id += 1;
+                let id = self.field_paste_id;
+                return Task::perform(read_clipboard(), move |text| {
+                    Message::FieldPasted(field, id, text)
+                });
+            }
+            Message::FieldPasted(field, id, Some(value))
+                if id == self.field_paste_id && self.route == Route::Providers && !self.saving =>
+            {
+                let value = value.trim().to_owned();
+                return match field {
+                    ProviderField::Key => self.update(Message::Key(value)),
+                    ProviderField::Endpoint => self.update(Message::EndpointAt(0, value)),
+                    ProviderField::Model => {
+                        self.models = combo_box::State::with_selection(
+                            self.model_names.clone(),
+                            Some(&value),
+                        );
+                        self.update(Message::Model(value))
+                    }
+                    ProviderField::Service => Task::none(),
+                };
+            }
             Message::TextCopy(target) => {
                 self.editor_menu = false;
                 self.terminal_menu = false;
-                if let Some(selected) = self.text_content(target).selection() {
+                let selection = match target {
+                    TextTarget::Composer => self.editor.selection(),
+                    TextTarget::Terminal => self
+                        .terminal
+                        .as_ref()
+                        .and_then(terminal::Session::selection),
+                };
+                if let Some(selected) = selection {
                     return iced::clipboard::write(selected);
                 }
             }
-            Message::TextCut(target) => {
+            Message::TextCut(TextTarget::Composer) => {
                 self.editor_menu = false;
-                self.terminal_menu = false;
-                if self.text_edit_allowed(target) {
-                    let selected = self.text_content_mut(target).selection();
-                    if let Some(selected) = selected {
-                        self.text_content_mut(target)
-                            .perform(text_editor::Action::Edit(text_editor::Edit::Delete));
-                        return iced::clipboard::write(selected);
-                    }
+                if let Some(selected) = self.editor.selection() {
+                    self.editor
+                        .perform(text_editor::Action::Edit(text_editor::Edit::Delete));
+                    return iced::clipboard::write(selected);
                 }
             }
             Message::TextPaste(target) => {
                 self.editor_menu = false;
                 self.terminal_menu = false;
-                // NOTE: iced::clipboard::read() never resolves in this VM
-                // (the oneshot Task produces no message), so read the
-                // clipboard directly with arboard on a blocking thread.
-                return Task::perform(
-                    async move {
-                        tokio::task::spawn_blocking(|| {
-                            arboard::Clipboard::new()
-                                .and_then(|mut clipboard| clipboard.get_text())
-                                .ok()
+                return match target {
+                    TextTarget::Composer => Task::perform(read_clipboard(), |text| {
+                        Message::TextPasted(TextTarget::Composer, text)
+                    }),
+                    TextTarget::Terminal => {
+                        self.terminal.as_ref().map_or_else(Task::none, |terminal| {
+                            let id = terminal.id();
+                            Task::perform(read_clipboard(), move |text| {
+                                Message::TerminalPaste(id, text)
+                            })
                         })
-                        .await
-                        .ok()
-                        .flatten()
-                    },
-                    move |text| Message::TextPasted(target, text),
-                );
+                    }
+                };
             }
-            Message::TextPasted(target, Some(text)) if !text.is_empty() => {
-                if self.text_edit_allowed(target) {
-                    self.text_content_mut(target)
-                        .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
-                            std::sync::Arc::new(text),
-                        )));
+            Message::TextPasted(TextTarget::Composer, Some(text)) if !text.is_empty() => {
+                let edit = text_editor::Edit::Paste(std::sync::Arc::new(text));
+                self.editor.perform(text_editor::Action::Edit(edit));
+            }
+            Message::TerminalPaste(id, Some(text))
+                if !text.is_empty() && matches!(self.workspace_panel, WorkspacePanel::Terminal) =>
+            {
+                if let Some(terminal) = &self.terminal
+                    && terminal.id() == id
+                {
+                    terminal.paste(&text);
                 }
             }
-            Message::TextPasted(..) => {}
             Message::TextSelectAll(target) => {
                 self.editor_menu = false;
                 self.terminal_menu = false;
-                self.text_content_mut(target)
-                    .perform(text_editor::Action::SelectAll);
+                match target {
+                    TextTarget::Composer => self.editor.perform(text_editor::Action::SelectAll),
+                    TextTarget::Terminal => {
+                        if let Some(terminal) = &self.terminal {
+                            terminal.select_all();
+                        }
+                    }
+                }
+            }
+            Message::CopyBubbleSelection(index) => {
+                self.bubble_menu = None;
+                if let Some(bubble) = self.bubbles.get(index) {
+                    return iced::clipboard::write(
+                        bubble
+                            .editor
+                            .selection()
+                            .unwrap_or_else(|| bubble.raw.clone()),
+                    );
+                }
             }
             Message::CopyBubble(index) => {
                 self.bubble_menu = None;
@@ -267,6 +341,8 @@ impl App {
             }
             Message::Tick => return self.poll(),
             Message::Service(service) if !self.saving => {
+                self.field_paste_id += 1;
+                self.field_menu = None;
                 self.service = service;
                 self.connected = false;
                 self.key.clear();
@@ -344,7 +420,7 @@ impl App {
                     if self.hybrid.enabled() {
                         self.hybrid = HybridState::Off;
                         self.persist_hybrid();
-                        self.status = "Cloud Hybrid dimatikan".into();
+                        self.status = "Cloud Hybrid disabled".into();
                     }
                     return Task::none();
                 }
@@ -377,8 +453,7 @@ impl App {
                 if self.hybrid_cloud == "codespaces" {
                     let repo = self.hybrid_repo.trim().to_owned();
                     if repo.is_empty() {
-                        self.status =
-                            "Isi repo GitHub dulu (mis. gunrflxtion/qyroq-desktop)".into();
+                        self.status = "Enter a GitHub repository as owner/name".into();
                         return Task::none();
                     }
                     return self.start_codespace_setup(repo);
@@ -386,7 +461,7 @@ impl App {
                 let client_id = self.hybrid_client_id.trim().to_owned();
                 let client_secret = self.hybrid_client_secret.trim().to_owned();
                 if client_id.is_empty() || client_secret.is_empty() {
-                    self.status = "Isi OAuth client ID dan secret dulu".into();
+                    self.status = "Enter the OAuth client ID and secret".into();
                     return Task::none();
                 }
                 return self.start_hybrid_setup(client_id, Some(client_secret));
@@ -402,9 +477,9 @@ impl App {
                     self.hybrid_popup = false;
                     self.persist_hybrid();
                     self.status = if account.is_empty() {
-                        "Cloud Hybrid aktif".into()
+                        "Cloud Hybrid enabled".into()
                     } else {
-                        format!("Cloud Hybrid aktif · {account}")
+                        format!("Cloud Hybrid enabled · {account}")
                     };
                 }
                 Err(error) => {
@@ -414,12 +489,31 @@ impl App {
                     self.status = error;
                 }
             },
-            Message::Permission(approved) => {
-                if let Some((_, response)) = self.permission.take() {
-                    let _ = response.send(approved);
+            Message::Permission(id, approval) => {
+                if self
+                    .permission
+                    .as_ref()
+                    .is_some_and(|request| request.id == id)
+                    && let Some(request) = self.permission.take()
+                {
+                    let _ = request.response.send(approval);
+                    self.status = if approval != agent::Approval::Deny {
+                        "Agent working…"
+                    } else {
+                        "Action rejected"
+                    }
+                    .into();
                 }
             }
+            Message::ResetApprovals => {
+                self.status = match self.store.clear_saved_approvals() {
+                    Ok(()) => "Saved approvals cleared".into(),
+                    Err(error) => error.to_string(),
+                };
+            }
             Message::EditProvider(id) if !self.saving && !self.busy => {
+                self.field_paste_id += 1;
+                self.field_menu = None;
                 if let Some(profile) = self.profiles.iter().find(|p| p.id == id).cloned() {
                     self.select_profile(&profile);
                     self.provider_dialog = true;
@@ -530,6 +624,10 @@ impl App {
                     Err(error) => self.status = error,
                 }
             }
+            Message::Server(server, action) => return self.update_server(server, action),
+            Message::Automation(action) => return self.update_automation(action),
+            Message::Plugin(action) => self.update_plugins(action),
+            Message::Cloud(action) => return self.update_cloud(action),
             Message::Theme(mode) => {
                 self.theme_mode = mode;
                 if let Err(e) = self
@@ -537,6 +635,18 @@ impl App {
                     .set_setting("theme", &serde_json::to_string(&mode).unwrap_or_default())
                 {
                     self.status = e.to_string();
+                }
+            }
+            Message::Transparency(value) => {
+                let value = value.min(100);
+                if self.window_transparency != Some(value) {
+                    self.window_transparency = Some(value);
+                    if let Err(error) = self
+                        .store
+                        .set_setting("ui:window_transparency", &value.to_string())
+                    {
+                        self.status = error.to_string();
+                    }
                 }
             }
             Message::OsTheme(dark) => self.system_dark = dark,
@@ -567,7 +677,7 @@ impl App {
                 return Task::perform(
                     async {
                         Ok(rfd::AsyncFileDialog::new()
-                            .set_title("Attach context files")
+                            .set_title("Attach images or text files")
                             .pick_files()
                             .await
                             .unwrap_or_default()
@@ -647,56 +757,73 @@ impl App {
                     let _ = std::process::Command::new("xdg-open").arg(uri).spawn();
                 }
             }
-            Message::Diff => {
+            Message::Diff => return self.update(Message::GitReview(tools::GitView::Changes)),
+            Message::GitReview(view) => {
                 let request = self.panel_request + 1;
                 self.show_workspace_panel(WorkspacePanel::Review {
                     request,
-                    text: "Loading diff…".into(),
+                    text: "Loading Git…".into(),
+                    view,
                 });
-                return Task::perform(tools::review(self.workspace.clone()), move |result| {
+                return Task::perform(tools::review(self.workspace.clone(), view), move |result| {
                     Message::DiffResult(request, result)
                 });
             }
             Message::DiffResult(id, result) => {
-                if let WorkspacePanel::Review { request, text } = &mut self.workspace_panel
+                if let WorkspacePanel::Review { request, text, .. } = &mut self.workspace_panel
                     && *request == id
                 {
                     *text = result.unwrap_or_else(|e| e);
                 }
             }
+            Message::Checkpoints => {
+                self.show_workspace_panel(WorkspacePanel::Checkpoints);
+                self.checkpoint_status.clear();
+                self.reload_checkpoints();
+            }
+            Message::SelectCheckpoint(id) if !self.restoring_checkpoint => {
+                self.selected_checkpoint = id
+            }
+            Message::RestoreCheckpoint(id)
+                if !self.busy
+                    && !self.restoring_checkpoint
+                    && self.automation.cancel.is_none()
+                    && self.selected_checkpoint == Some(id)
+                    && matches!(self.workspace_panel, WorkspacePanel::Checkpoints) =>
+            {
+                self.restoring_checkpoint = true;
+                self.checkpoint_status = "Restoring…".into();
+                let database = self.database.clone();
+                let workspace = self.workspace.clone();
+                let session = self.session;
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let store =
+                                Store::open(&database).map_err(|error| error.to_string())?;
+                            qyroq_core::checkpoints::restore(&store, &workspace, session, id)
+                                .map_err(|error| error.to_string())
+                        })
+                        .await
+                        .map_err(|error| error.to_string())?
+                    },
+                    Message::CheckpointRestored,
+                );
+            }
+            Message::CheckpointRestored(result) => {
+                self.restoring_checkpoint = false;
+                self.selected_checkpoint = None;
+                self.checkpoint_status = result.unwrap_or_else(|error| error);
+                self.reload_checkpoints();
+                if self.closing {
+                    return self.close();
+                }
+            }
             Message::Terminal => {
                 self.show_workspace_panel(WorkspacePanel::Terminal);
+                self.start_terminal();
             }
-            Message::TerminalEdit(action) => {
-                if matches!(action, text_editor::Action::Click(_)) {
-                    self.terminal_menu = false;
-                }
-                let editing = action.is_edit();
-                if editing && (self.terminal_busy || !self.terminal_in_input_zone()) {
-                    // History is read-only, and no typing while a command runs.
-                } else {
-                    self.terminal_editor.perform(action);
-                }
-            }
-            Message::RunCommand if !self.terminal_busy => {
-                let command = self.terminal_command();
-                if command.is_empty() {
-                    self.terminal_append("\n$ ");
-                } else {
-                    self.terminal_busy = true;
-                    self.terminal_append("\n");
-                    return Task::perform(
-                        tools::command(self.workspace.clone(), command),
-                        Message::CommandResult,
-                    );
-                }
-            }
-            Message::CommandResult(result) => {
-                self.terminal_busy = false;
-                self.terminal_append(&result.unwrap_or_else(|e| e));
-                self.terminal_append("\n$ ");
-                self.terminal_trim_history();
-            }
+            Message::TerminalWake => return Task::none(),
             Message::OpenFile => {
                 self.panel_request += 1;
                 let request = self.panel_request;
@@ -720,6 +847,8 @@ impl App {
                 self.show_workspace_panel(WorkspacePanel::File { title, text });
             }
             Message::Dismiss => {
+                self.field_paste_id += 1;
+                self.field_menu = None;
                 self.show_workspace_panel(WorkspacePanel::Chat);
                 self.provider_dialog = false;
                 self.agent_menu = None;
@@ -764,7 +893,7 @@ impl App {
         self.hybrid = HybridState::Preparing;
         self.hybrid_popup = false;
         self.persist_hybrid();
-        self.status = "Menyiapkan Cloud Hybrid…".into();
+        self.status = "Setting up Cloud Hybrid…".into();
         Task::perform(hybrid_setup(client_id, client_secret), Message::HybridSetup)
     }
     fn bind_agent_profile(&mut self) -> qyroq_core::Result<()> {
@@ -825,15 +954,22 @@ impl App {
         Task::none()
     }
     fn send(&mut self) -> Task<Message> {
-        if self.busy || self.closing {
+        if self.busy
+            || self.closing
+            || self.restoring_checkpoint
+            || self.automation.cancel.is_some()
+            || self.syncing
+        {
             return Task::none();
         }
-        let prompt = self.editor.text().trim().to_owned();
+        let mut prompt = self.editor.text().trim().to_owned();
         if prompt.is_empty() {
-            return Task::none();
+            if self.attachments.is_empty() {
+                return Task::none();
+            }
+            prompt = "Analyze the attached files.".into();
         }
-        // Cloud Hybrid: klasifikasikan tugas sebelum dikirim, supaya router
-        // tahu tujuan eksekusinya (lokal atau cloud).
+        // Classify the task before choosing its execution target.
         let level = {
             let bytes: usize = self
                 .attachments
@@ -849,25 +985,26 @@ impl App {
             self.route = Route::Providers;
             return Task::none();
         }
+        use qyroq_core::provider::vision::{self, Attachment};
+        let mut images = Vec::new();
         let setup = (|| -> qyroq_core::Result<(i64, Vec<ChatMessage>)> {
             let mut prompt = prompt.clone();
+            let mut remaining = vision::MAX_IMAGE_BYTES;
             for path in &self.attachments {
-                use std::io::Read;
-                let file = std::fs::File::open(path)?;
-                if !file.metadata()?.is_file() {
-                    return Err("Attachment must be a regular file".into());
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                match vision::read_attachment(path, remaining)? {
+                    Attachment::Text(content) => prompt.push_str(&format!(
+                        "\n\n<attached-file path={path:?}>\n{content}\n</attached-file>"
+                    )),
+                    Attachment::Image(image) => {
+                        if images.len() == vision::MAX_IMAGES {
+                            return Err("Attach up to four images per message.".into());
+                        }
+                        remaining -= image.byte_len();
+                        images.push(image);
+                        prompt.push_str(&format!("\n\n[Image attached: {name}]"));
+                    }
                 }
-                let mut bytes = vec![];
-                file.take(16385).read_to_end(&mut bytes)?;
-                if bytes.len() > 16384 {
-                    return Err("Each text attachment must be at most 16 KiB".into());
-                }
-                let content = String::from_utf8(bytes)
-                    .map_err(|_| "Only UTF-8 text attachments are supported")?;
-                prompt.push_str(&format!(
-                    "\n\n<attached-file path={:?}>\n{}\n</attached-file>",
-                    path, content
-                ));
             }
             if prompt.len() > 32768 {
                 return Err("Message and attachments exceed 32 KiB".into());
@@ -877,6 +1014,7 @@ impl App {
                 role: "user".into(),
                 content: prompt.clone(),
             });
+            qyroq_core::engine::retain_recent_history(&mut context, 44 * 1024);
             qyroq_core::engine::validate_context(&context)?;
             let run = self.store.begin_run(self.session, &prompt)?;
             Ok((run, context))
@@ -915,21 +1053,22 @@ impl App {
                 Level::High => provider::Effort::High,
                 Level::Max => provider::Effort::Max,
             }),
-            max_steps: match self.level {
-                Level::Low => 4,
-                Level::High => 12,
-                Level::Max => 32,
-            },
-            max_tokens: match self.level {
-                Level::Low => 32768,
-                Level::High => 131072,
-                Level::Max => 524288,
-            },
-            timeout_secs: match self.level {
-                Level::Low => 120,
-                Level::High => 600,
-                Level::Max => 1800,
-            },
+            conversational: true,
+            desktop_browser: true,
+            browser_session: self.browser_session,
+            plugins: qyroq_core::plugins::parse(
+                &self
+                    .store
+                    .setting("plugins:local", "[]")
+                    .unwrap_or_default(),
+            )
+            .unwrap_or_default(),
+            images,
+            mcp: self.mcp.active_argv(),
+            lsp: self.lsp.active_argv(),
+            max_steps: 32,
+            max_tokens: 1_000_000,
+            timeout_secs: 3600,
             ..Default::default()
         };
         let destination = qyroq_core::hybrid::route(level, &self.hybrid);
@@ -937,7 +1076,7 @@ impl App {
             target.destination = destination;
             options.hybrid = Some(target);
             if destination != qyroq_core::hybrid::Destination::Local {
-                self.status = format!("Routing ke cloud ({level})…");
+                self.status = format!("Routing to the cloud ({level})…");
             }
         }
         std::thread::spawn(move || {
@@ -964,7 +1103,7 @@ impl App {
                     Err(error) => store
                         .fail_run(
                             run,
-                            error.to_string().contains("dibatalkan")
+                            error.to_string().contains("cancelled")
                                 || error.to_string().contains("cancelled"),
                             &error.to_string(),
                         )
@@ -987,6 +1126,9 @@ impl App {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        if events.is_empty() {
+            return Task::none();
+        }
         for event in events {
             match event {
                 Event::Delta(delta) => {
@@ -997,17 +1139,24 @@ impl App {
                     self.actions.push(progress);
                 }
                 Event::Permission {
+                    id,
                     tool,
-                    arguments,
+                    mut arguments,
+                    rememberable,
                     response,
                 } => {
-                    self.permission = Some((
-                        format!(
-                            "{tool}\n{}",
-                            serde_json::to_string_pretty(&arguments).unwrap_or_default()
-                        ),
+                    let scope = arguments
+                        .as_object_mut()
+                        .and_then(|details| details.remove("task_scope"))
+                        .and_then(|scope| scope.as_str().map(str::to_owned));
+                    self.permission = Some(PendingApproval {
+                        id,
+                        title: format!("Approve {tool}"),
+                        scope,
+                        details: serde_json::to_string_pretty(&arguments).unwrap_or_default(),
+                        rememberable,
                         response,
-                    ));
+                    });
                     self.status = "Waiting for your approval".into();
                 }
                 Event::Finished(result) => {
@@ -1037,7 +1186,7 @@ impl App {
                     }
                     qyroq_core::release_idle_memory();
                     if self.closing {
-                        return iced::exit();
+                        return self.close();
                     }
                 }
             }
@@ -1047,10 +1196,37 @@ impl App {
     fn show_workspace_panel(&mut self, panel: WorkspacePanel) {
         self.panel_request += 1;
         self.workspace_panel = panel;
+        self.selected_checkpoint = None;
         self.terminal_menu = false;
     }
 
-    fn close(&mut self) -> Task<Message> {
+    fn reload_checkpoints(&mut self) {
+        self.checkpoints =
+            match qyroq_core::checkpoints::list(&self.store, &self.workspace, self.session) {
+                Ok(items) => items,
+                Err(error) => {
+                    self.checkpoint_status = error.to_string();
+                    Vec::new()
+                }
+            };
+    }
+
+    pub(super) fn close(&mut self) -> Task<Message> {
+        if self.syncing {
+            self.closing = true;
+            return Task::none();
+        }
+        if self.automation.pending() {
+            self.closing = true;
+            if let Some(cancel) = &self.automation.cancel {
+                let _ = cancel.send(true);
+            }
+            return Task::none();
+        }
+        if self.restoring_checkpoint {
+            self.closing = true;
+            return Task::none();
+        }
         if self.busy {
             self.closing = true;
             if let Some(cancel) = &self.cancel {
@@ -1064,9 +1240,7 @@ impl App {
     }
 }
 
-/// Setup Cloud Hybrid di background: login Google lewat pop-up (atau pakai
-/// refresh token yang sudah tersimpan), daftarkan kunci SSH aplikasi ke
-/// Cloud Shell lewat API, lalu ambil alamat SSH-nya.
+/// Connect to Cloud Hybrid and prepare the remote execution target.
 async fn codespace_setup(repo: String, token: String) -> Result<HybridState, String> {
     use qyroq_core::hybrid;
     let token = if token.trim().is_empty() {
@@ -1078,11 +1252,11 @@ async fn codespace_setup(repo: String, token: String) -> Result<HybridState, Str
         Some(token)
     };
     let account = hybrid::gh_login(&token).await.map_err(|_| {
-        "Login GitHub dulu: jalankan `gh auth login` di terminal, atau tempel PAT di form Codespaces."
+        "Sign in to GitHub with `gh auth login` in the terminal or enter a personal access token in the Codespaces form."
             .to_string()
     })?;
     hybrid::repo_check(&repo, &token).await.map_err(|_| {
-        format!("Repo {repo} tidak ditemukan atau tidak bisa diakses. Buat dulu repo privatnya di GitHub.")
+        format!("Repository {repo} is missing or inaccessible. Create a private repository on GitHub or check your access.")
     })?;
     let codespace = hybrid::codespace_find(&repo, &token)
         .await
@@ -1114,7 +1288,7 @@ async fn hybrid_setup(
         };
         let access = match hybrid::load_refresh_token().await {
             Ok(refresh) => hybrid::refresh_access_token(&client, &refresh).await,
-            Err(_) => Err("belum ada refresh token".into()),
+            Err(_) => Err("No refresh token saved".into()),
         };
         let access = match access {
             Ok(token) => token,
@@ -1132,13 +1306,13 @@ async fn hybrid_setup(
         let env = hybrid::start_environment(&access, &public).await?;
         let host = env
             .ssh_host
-            .ok_or("Cloud Shell tidak mengembalikan alamat SSH")?;
+            .ok_or("Cloud Shell did not return an SSH host")?;
         let port = env
             .ssh_port
-            .ok_or("Cloud Shell tidak mengembalikan port SSH")? as u16;
+            .ok_or("Cloud Shell did not return an SSH port")? as u16;
         let user = env
             .ssh_username
-            .ok_or("Cloud Shell tidak mengembalikan username SSH")?;
+            .ok_or("Cloud Shell did not return an SSH username")?;
         Ok(HybridState::On {
             account,
             project: "default".into(),
@@ -1151,79 +1325,13 @@ async fn hybrid_setup(
     run.await.map_err(|e: qyroq_core::Error| e.to_string())
 }
 
-impl App {
-    const TERMINAL_PROMPT: &str = "$ ";
-
-    fn text_content(&self, target: TextTarget) -> &text_editor::Content {
-        match target {
-            TextTarget::Composer => &self.editor,
-            TextTarget::Terminal => &self.terminal_editor,
-        }
-    }
-
-    fn text_content_mut(&mut self, target: TextTarget) -> &mut text_editor::Content {
-        match target {
-            TextTarget::Composer => &mut self.editor,
-            TextTarget::Terminal => &mut self.terminal_editor,
-        }
-    }
-
-    fn text_edit_allowed(&self, target: TextTarget) -> bool {
-        match target {
-            TextTarget::Composer => true,
-            TextTarget::Terminal => !self.terminal_busy && self.terminal_in_input_zone(),
-        }
-    }
-
-    fn terminal_last_line(&self) -> String {
-        self.terminal_editor
-            .line(self.terminal_editor.line_count().saturating_sub(1))
-            .map(|line| line.text.into_owned())
-            .unwrap_or_default()
-    }
-
-    fn terminal_command(&self) -> String {
-        self.terminal_last_line()
-            .strip_prefix(Self::TERMINAL_PROMPT)
-            .unwrap_or("")
-            .trim()
-            .to_owned()
-    }
-
-    fn terminal_in_input_zone(&self) -> bool {
-        let cursor = self.terminal_editor.cursor();
-        cursor.position.line == self.terminal_editor.line_count().saturating_sub(1)
-            && cursor.position.column >= Self::TERMINAL_PROMPT.len()
-            && self.terminal_last_line().starts_with(Self::TERMINAL_PROMPT)
-    }
-
-    fn terminal_append(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        self.terminal_editor
-            .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
-        self.terminal_editor
-            .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
-                std::sync::Arc::new(text.to_owned()),
-            )));
-    }
-
-    fn terminal_trim_history(&mut self) {
-        let text = self.terminal_editor.text();
-        if text.len() <= 131072 {
-            return;
-        }
-        let cut = text.len() - 131072;
-        let mut start = text[cut..]
-            .find('\n')
-            .map(|index| cut + index + 1)
-            .unwrap_or(cut);
-        while !text.is_char_boundary(start) {
-            start += 1;
-        }
-        self.terminal_editor = text_editor::Content::with_text(&text[start..]);
-        self.terminal_editor
-            .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
-    }
+async fn read_clipboard() -> Option<String> {
+    tokio::task::spawn_blocking(|| {
+        arboard::Clipboard::new()
+            .and_then(|mut clipboard| clipboard.get_text())
+            .ok()
+    })
+    .await
+    .ok()
+    .flatten()
 }

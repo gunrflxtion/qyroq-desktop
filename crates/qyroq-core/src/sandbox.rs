@@ -38,11 +38,11 @@ pub fn command(
         || argv.len() > 64
         || argv.iter().any(|a| a.len() > 16384 || a.contains('\0'))
     {
-        return Err("Argumen perintah tidak valid".into());
+        return Err("Invalid command arguments".into());
     }
     let workspace = workspace.canonicalize()?;
     if !workspace.is_dir() || workspace == Path::new("/") {
-        return Err("Pilih direktori workspace selain root".into());
+        return Err("Choose a workspace directory other than the filesystem root".into());
     }
     let mut command = Command::new("/usr/bin/bwrap");
     command.args(["--die-with-parent", "--new-session", "--unshare-all"]);
@@ -139,7 +139,7 @@ fn spawn_pipes(mut command: Command) -> Result<Process> {
         .kill_on_drop(true)
         .process_group(0);
     let child = command.spawn()?;
-    let group = child.id().ok_or("Proses tidak memiliki PID")?;
+    let group = child.id().ok_or("The process has no PID")?;
     let identity = crate::persistence::process_identity(group);
     Ok(Process {
         child,
@@ -162,8 +162,16 @@ pub async fn capture(mut command: Command, seconds: u64) -> Result<std::process:
     command.stderr(Stdio::piped());
     let mut process = spawn_pipes(command)?;
     process.child.stdin.take();
-    let mut stdout = process.child.stdout.take().ok_or("stdout tidak tersedia")?;
-    let mut stderr = process.child.stderr.take().ok_or("stderr tidak tersedia")?;
+    let mut stdout = process
+        .child
+        .stdout
+        .take()
+        .ok_or("Standard output is unavailable")?;
+    let mut stderr = process
+        .child
+        .stderr
+        .take()
+        .ok_or("Standard error is unavailable")?;
     let output = tokio::time::timeout(Duration::from_secs(seconds), async {
         let mut bytes = vec![];
         let mut errors = vec![];
@@ -173,12 +181,12 @@ pub async fn capture(mut command: Command, seconds: u64) -> Result<std::process:
                 count=stdout.read(&mut out_buf),if !out_done=>{let count=count?;out_done=count==0;bytes.extend_from_slice(&out_buf[..count]);},
                 count=stderr.read(&mut err_buf),if !err_done=>{let count=count?;err_done=count==0;errors.extend_from_slice(&err_buf[..count]);},
             }
-            if bytes.len()+errors.len()>OUTPUT_LIMIT{return Err::<_,crate::Error>("Output melampaui 64 KiB; proses dihentikan".into());}
+            if bytes.len()+errors.len()>OUTPUT_LIMIT{return Err::<_,crate::Error>("Output exceeded 64 KiB. The process was stopped.".into());}
         }
         let status = process.child.wait().await?;
         Ok(std::process::Output { status, stdout: bytes, stderr: errors })
     })
     .await
-    .map_err(|_| "Perintah melewati timeout; proses dihentikan")??;
+    .map_err(|_| "Command timed out and was stopped")??;
     Ok(output)
 }

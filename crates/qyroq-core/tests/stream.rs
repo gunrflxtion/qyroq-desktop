@@ -79,8 +79,8 @@ async fn invoke(body: &str, kind: &str) -> (qyroq_core::Result<provider::Reply>,
 #[tokio::test(flavor = "current_thread")]
 async fn fragmented_utf8_ndjson_and_sse_stream_to_events_and_report_usage() {
     let packets = [
-        serde_json::json!({"message":{"content":"Halo 世界 "},"done":false}),
-        serde_json::json!({"message":{"content":"selesai"},"done":true,"prompt_eval_count":8,"eval_count":4}),
+        serde_json::json!({"message":{"content":"Hello 世界 "},"done":false}),
+        serde_json::json!({"message":{"content":"completed"},"done":true,"prompt_eval_count":8,"eval_count":4}),
     ];
     for sse in [false, true] {
         let body = packets
@@ -103,7 +103,7 @@ async fn fragmented_utf8_ndjson_and_sse_stream_to_events_and_report_usage() {
         )
         .await;
         let reply = reply.unwrap();
-        assert_eq!(reply.content, "Halo 世界 selesai");
+        assert_eq!(reply.content, "Hello 世界 completed");
         assert_eq!(chunks.join(""), reply.content);
         assert_eq!(reply.output_tokens, 4);
         assert!(reply.metered);

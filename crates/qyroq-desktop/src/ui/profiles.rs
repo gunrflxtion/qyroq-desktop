@@ -56,7 +56,7 @@ impl App {
         } else {
             self.profiles = serde_json::from_str(&saved)?;
         }
-        // Profil lama hanya punya satu endpoint; samakan ke daftar.
+        // Migrate profiles that stored a single endpoint.
         for profile in &mut self.profiles {
             if profile.endpoints.is_empty() {
                 profile.endpoints = vec![profile.endpoint.clone()];

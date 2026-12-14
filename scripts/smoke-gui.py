@@ -44,7 +44,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         system = payload['messages'][0]['content']
         if model == 'mock-slow':
             slow.wait(12)
-        if 'Anda Planner' in system or 'Anda Reviewer' in system:
+        if 'You are the Qyroq Planner' in system or 'You are the Qyroq Reviewer' in system:
             content = 'Independent plan: inspect, change, verify.'
         elif model in ['mock-agent', 'mock-team']:
             step = counts.get(model, 0)

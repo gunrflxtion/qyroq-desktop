@@ -28,29 +28,42 @@ pub struct Context {
     pub mcp: Vec<String>,
     pub lsp: Vec<String>,
     pub browser: Option<crate::integrations::Browser>,
+    pub desktop_browser: bool,
+    pub browser_session: crate::integrations::BrowserSession,
+    pub(crate) requested_browser: bool,
+    pub(crate) task_approval: Option<crate::agent::TaskApproval>,
+    pub desktop: crate::desktop::Desktop,
+    browser_fallback: bool,
+    pub plugins: Vec<crate::plugins::Plugin>,
     pub events: Option<std::sync::mpsc::Sender<crate::agent::Event>>,
     database: PathBuf,
-    /// Cloud Hybrid: tujuan eksekusi cloud bila tugas dirutekan ke cloud.
+    /// Remote execution target for Cloud Hybrid commands.
     pub hybrid: Option<crate::hybrid::HybridTarget>,
-    /// Eskalasi: true bila satu langkah lokal sudah terbukti terlalu berat,
-    /// sehingga langkah terminal berikutnya langsung ke cloud.
+    /// Keep routing terminal steps to the cloud after a local timeout.
     pub escalated: bool,
     cloud_shell_ready: bool,
 }
 
-pub const CATALOG: &str = "file.list {path?}; file.read {path,start_line?:0,max_lines?:200}; file.search {path,query}; file.write {path,content}; file.patch {path,old,new} replaces exactly one occurrence (preferred for edits); run.journal {}; checkpoint.restore {action_id}; terminal.run {argv:[program,args],network?:bool}; git.status {}; git.diff {}; git.log {}; memory.search {query?}; memory.save {content}; memory.delete {id}; mcp.list {}; mcp.call {tool,arguments}; lsp.symbols {query?}; lsp.hover {path,line,character}; browser.navigate {url}; browser.click {selector}; browser.type {selector,text}; browser.text {}; browser.screenshot {path}";
+pub const CATALOG: &str = "file.list {path?}; file.read {path,start_line?:0,max_lines?:200}; file.search {path,query}; file.write {path,content}; file.patch {path,old,new} replaces exactly one occurrence (preferred for edits); run.journal {}; checkpoint.restore {action_id}; terminal.run {argv:[program,args],network?:bool}; git.status {}; git.diff {}; git.log {}; memory.search {query?}; memory.save {content}; memory.delete {id}; mcp.list {}; mcp.call {tool,arguments}; lsp.symbols {query?}; lsp.hover {path,line,character}; lsp.definition {path,line,character}; lsp.completion {path,line,character}; lsp.diagnostics {path}; browser.navigate {url}; browser.click {selector}; browser.type {selector,text}; browser.text {selector?}; browser.screenshot {path}";
 
 pub fn read_only(name: &str) -> bool {
     matches!(
         name,
         "file.list"
+            | "desktop.apps"
             | "file.read"
             | "file.search"
             | "run.journal"
+            | "plugin.list"
             | "git.status"
             | "git.diff"
             | "git.log"
             | "memory.search"
+            | "lsp.symbols"
+            | "lsp.hover"
+            | "lsp.definition"
+            | "lsp.completion"
+            | "lsp.diagnostics"
     )
 }
 
@@ -58,7 +71,7 @@ fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
     value
         .get(key)
         .and_then(Value::as_str)
-        .ok_or_else(|| format!("Argumen {key} harus teks").into())
+        .ok_or_else(|| format!("Argument {key} must be a string").into())
 }
 
 pub fn safe_open(root: &Path, relative: &str, writable: bool, create: bool) -> Result<File> {
@@ -83,7 +96,7 @@ fn open(
             )
         })
     {
-        return Err("Path harus relatif di dalam workspace".into());
+        return Err("Use a path relative to the workspace".into());
     }
     let root = File::open(root)?;
     let relative = CString::new(relative)?;
@@ -121,7 +134,7 @@ fn open(
     }
     let file = unsafe { File::from_raw_fd(fd as i32) };
     if file.metadata()?.is_file() && file.metadata()?.nlink() > 1 {
-        return Err("Hard link ditolak untuk alat berkas".into());
+        return Err("File tools reject hard links".into());
     }
     Ok(file)
 }
@@ -133,12 +146,12 @@ pub fn read_text_file(path: &Path) -> Result<String> {
 pub fn read_file(root: &Path, path: &str) -> Result<Vec<u8>> {
     let file = safe_open(root, path, false, false)?;
     if !file.metadata()?.is_file() {
-        return Err("Path bukan berkas biasa".into());
+        return Err("The path must refer to a regular file".into());
     }
     let mut bytes = vec![];
     file.take(262145).read_to_end(&mut bytes)?;
     if bytes.len() > 262144 {
-        return Err("Berkas melampaui 256 KiB".into());
+        return Err("File exceeds 256 KiB".into());
     }
     Ok(bytes)
 }
@@ -153,12 +166,14 @@ impl Context {
     ) -> Result<Self> {
         let workspace = workspace.canonicalize()?;
         if !workspace.is_dir() || workspace == Path::new("/") {
-            return Err("Workspace tidak valid".into());
+            return Err("Invalid workspace".into());
         }
         let store = Store::open(database)?;
         store.bind_workspace(
             run,
-            workspace.to_str().ok_or("Workspace harus berupa UTF-8")?,
+            workspace
+                .to_str()
+                .ok_or("The workspace path must use UTF-8")?,
         )?;
         Ok(Self {
             workspace,
@@ -168,6 +183,13 @@ impl Context {
             mcp,
             lsp,
             browser: None,
+            desktop_browser: false,
+            browser_session: crate::integrations::BrowserSession::Temporary,
+            requested_browser: false,
+            task_approval: None,
+            desktop: crate::desktop::Desktop::default(),
+            browser_fallback: false,
+            plugins: vec![],
             events: None,
             database: database.to_path_buf(),
             hybrid: None,
@@ -176,7 +198,16 @@ impl Context {
         })
     }
     pub async fn execute(&mut self, call: &Call, action: i64) -> Result<String> {
+        let checkpointed =
+            if self.full_access && matches!(call.name.as_str(), "file.write" | "file.patch") {
+                crate::checkpoints::workspace_write(&self.workspace, call)?
+            } else {
+                None
+            };
+        let checkpointed_write = checkpointed.is_some();
+        let call = checkpointed.as_ref().unwrap_or(call);
         if self.full_access
+            && !checkpointed_write
             && !(call.name == "terminal.run" && self.hybrid.is_some())
             && let Some(result) = crate::native_tools::execute(&self.workspace, call).await
         {
@@ -189,13 +220,16 @@ impl Context {
                 let config: crate::provider::Config = serde_json::from_value(
                     args.get("provider")
                         .cloned()
-                        .ok_or("Konfigurasi provider belum diisi")?,
+                        .ok_or("Configure a provider first")?,
                 )?;
                 let mut options: crate::agent::Options =
                     serde_json::from_value(args.get("options").cloned().unwrap_or(json!({})))?;
                 options.workspace = self.workspace.clone();
                 options.unattended = true;
-                let events = self.events.clone().ok_or("Bus tugas tidak tersedia")?;
+                let events = self
+                    .events
+                    .clone()
+                    .ok_or("The task event channel is unavailable")?;
                 let (_sender, cancel) = tokio::sync::watch::channel(false);
                 let reply = Box::pin(crate::agent::run(
                     config,
@@ -227,7 +261,7 @@ impl Context {
                 let text = String::from_utf8(read_file(&self.workspace, string(args, "path")?)?)?;
                 let query = string(args, "query")?;
                 if query.is_empty() || query.len() > 256 {
-                    return Err("Kueri harus 1–256 byte".into());
+                    return Err("The query must be 1–256 bytes".into());
                 }
                 let found=text.lines().enumerate().filter(|(_,line)|line.contains(query)).take(21).map(|(line,text)|json!({"line":line,"excerpt":text.chars().take(128).collect::<String>()})).collect::<Vec<_>>();
                 Ok(json!({"truncated":found.len()>20,"matches":found.into_iter().take(20).collect::<Vec<_>>()} ).to_string())
@@ -237,14 +271,14 @@ impl Context {
                 let relative = args.get("path").and_then(Value::as_str).unwrap_or(".");
                 let dir = safe_open(&self.workspace, relative, false, false)?;
                 if !dir.metadata()?.is_dir() {
-                    return Err("Path bukan direktori".into());
+                    return Err("The path must refer to a directory".into());
                 }
                 let mut entries = std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))?
                     .take(201)
                     .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
                     .collect::<std::io::Result<Vec<_>>>()?;
                 if entries.len() > 200 {
-                    return Err("Direktori melebihi 200 entri; pilih subdirektori".into());
+                    return Err("The directory exceeds 200 entries. Choose a subdirectory.".into());
                 }
                 entries.sort();
                 Ok(entries.join("\n"))
@@ -260,7 +294,8 @@ impl Context {
                         || !current.contains(old)
                     {
                         return Err(
-                            "Patch memerlukan tepat satu kecocokan old yang tidak kosong".into(),
+                            "The patch requires exactly one match for a nonempty old fragment"
+                                .into(),
                         );
                     }
                     patched = current.replacen(old, string(args, "new")?, 1);
@@ -269,12 +304,12 @@ impl Context {
                     string(args, "content")?.as_bytes()
                 };
                 if content.len() > 262144 {
-                    return Err("Tulisan melampaui 256 KiB".into());
+                    return Err("Write exceeds 256 KiB".into());
                 }
                 let previous = match safe_open(&self.workspace, path, false, false) {
                     Ok(file) => {
                         if !file.metadata()?.is_file() {
-                            return Err("Target bukan berkas biasa".into());
+                            return Err("The target must be a regular file".into());
                         }
                         Some(read_file(&self.workspace, path)?)
                     }
@@ -289,21 +324,21 @@ impl Context {
                     }
                 };
                 self.store.save_backup(action, path, previous.as_deref())?;
+                self.store.backup_hash(action, content)?;
                 let mut file = if previous.is_none() {
                     safe_new(&self.workspace, path)?
                 } else {
                     safe_open(&self.workspace, path, true, false)?
                 };
                 if !file.metadata()?.is_file() {
-                    return Err("Target bukan berkas biasa".into());
+                    return Err("The target must be a regular file".into());
                 }
                 file.set_len(0)?;
                 file.seek(SeekFrom::Start(0))?;
                 file.write_all(content)?;
                 file.sync_all()?;
-                self.store.backup_hash(action, content)?;
                 Ok(format!(
-                    "{} byte disimpan; checkpoint action_id={action}",
+                    "Saved {} bytes. Checkpoint action_id={action}",
                     content.len()
                 ))
             }
@@ -311,64 +346,19 @@ impl Context {
                 let id = args
                     .get("action_id")
                     .and_then(Value::as_i64)
-                    .ok_or("action_id tidak valid")?;
-                let (path, original, hash) = self.store.backup(id, &scope)?;
-                let mut current = vec![];
-                safe_open(&self.workspace, &path, false, false)?
-                    .take(1024 * 1024 + 1)
-                    .read_to_end(&mut current)?;
-                if current.len() > 1024 * 1024 {
-                    return Err("Target checkpoint terlalu besar".into());
-                }
-                if hash.is_empty() || crate::persistence::digest(&current) != hash {
-                    return Err(
-                        "Berkas berubah setelah checkpoint; pemulihan otomatis ditolak".into(),
-                    );
-                }
-                let Some(original) = original else {
-                    let relative = Path::new(&path);
-                    let parent = relative
-                        .parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .unwrap_or(Path::new("."));
-                    let directory = safe_open(
-                        &self.workspace,
-                        parent.to_str().ok_or("Path bukan UTF-8")?,
-                        false,
-                        false,
-                    )?;
-                    let filename = CString::new(
-                        relative
-                            .file_name()
-                            .ok_or("Nama berkas tidak tersedia")?
-                            .as_encoded_bytes(),
-                    )?;
-                    self.store.save_backup(action, &path, Some(&current))?;
-                    if unsafe { libc::unlinkat(directory.as_raw_fd(), filename.as_ptr(), 0) } < 0 {
-                        return Err(std::io::Error::last_os_error().into());
-                    }
-                    return Ok(format!(
-                        "Pembuatan {path} dibatalkan; checkpoint {action} menyimpan konten yang dihapus"
-                    ));
-                };
-                self.store.save_backup(action, &path, Some(&current))?;
-                let mut file = safe_open(&self.workspace, &path, true, false)?;
-                file.set_len(0)?;
-                file.write_all(&original)?;
-                file.sync_all()?;
-                self.store.backup_hash(action, &original)?;
-                Ok(format!("Checkpoint {id} dipulihkan ke {path}"))
+                    .ok_or("Invalid action ID")?;
+                crate::checkpoints::restore_file(&self.store, &self.workspace, id, action)
             }
             "terminal.run" => {
                 let argv = args
                     .get("argv")
                     .and_then(Value::as_array)
-                    .ok_or("argv harus array")?
+                    .ok_or("argv must be an array")?
                     .iter()
                     .map(|a| {
                         a.as_str()
                             .map(str::to_owned)
-                            .ok_or_else(|| "argv harus teks".into())
+                            .ok_or_else(|| "argv entries must be strings".into())
                     })
                     .collect::<Result<Vec<String>>>()?;
                 if let Some(target) = &mut self.hybrid
@@ -386,13 +376,13 @@ impl Context {
                     if !self.cloud_shell_ready && target.codespace.is_none() {
                         let client_id = self.store.setting("hybrid:client_id", "")?;
                         if client_id.is_empty() {
-                            return Err("Hubungkan ulang akun Google di menu Hybrid".into());
+                            return Err("Reconnect your Google account in Hybrid".into());
                         }
                         crate::hybrid::refresh_environment(client_id, target).await?;
                         self.cloud_shell_ready = true;
                     }
                     let output = crate::hybrid::run_remote(target, &argv, 60).await?;
-                    return Ok(format!("[dijalankan di cloud]\n{output}"));
+                    return Ok(format!("[ran in the cloud]\n{output}"));
                 }
                 if self.full_access {
                     let result = crate::native_tools::execute(&self.workspace, call)
@@ -400,7 +390,7 @@ impl Context {
                         .expect("native terminal tool is registered");
                     if result
                         .as_ref()
-                        .is_err_and(|e| e.to_string().contains("melewati timeout"))
+                        .is_err_and(|e| e.to_string().contains("timed out"))
                     {
                         self.escalated = true;
                     }
@@ -418,18 +408,16 @@ impl Context {
                     30,
                 )
                 .await;
-                // Eskalasi: perintah lokal yang kehabisan waktu membuktikan
-                // tugas lebih berat dari perkiraan; langkah terminal
-                // berikutnya langsung ke cloud.
+                // A local timeout routes subsequent terminal steps to the cloud.
                 if self.hybrid.is_some()
                     && result
                         .as_ref()
-                        .is_err_and(|e| e.to_string().contains("melewati timeout"))
+                        .is_err_and(|e| e.to_string().contains("timed out"))
                 {
                     self.escalated = true;
                     let _ = self.events.as_ref().map(|events| {
                         events.send(crate::agent::Event::Progress(
-                            "Langkah lokal kehabisan waktu; langkah terminal berikutnya dialihkan ke cloud"
+                            "The local step timed out. Subsequent terminal steps will run in the cloud."
                                 .into(),
                         ))
                     });
@@ -465,17 +453,40 @@ impl Context {
                 args.get("query").and_then(Value::as_str).unwrap_or(""),
             )?)?),
             "memory.save" => Ok(format!(
-                "Memori {} disimpan",
+                "Saved memory entry {}",
                 self.store.remember(&scope, string(args, "content")?)?
             )),
             "memory.delete" => {
                 self.store.forget(
                     &scope,
-                    args.get("id")
-                        .and_then(Value::as_i64)
-                        .ok_or("id tidak valid")?,
+                    args.get("id").and_then(Value::as_i64).ok_or("Invalid ID")?,
                 )?;
-                Ok("Memori dihapus".into())
+                Ok("Memory entry deleted".into())
+            }
+            "plugin.list" => Ok(serde_json::to_string(
+                &self
+                    .plugins
+                    .iter()
+                    .filter(|plugin| plugin.enabled)
+                    .map(|plugin| &plugin.name)
+                    .collect::<Vec<_>>(),
+            )?),
+            "plugin.tools" | "plugin.call" => {
+                let name = string(args, "plugin")?;
+                let plugin = self
+                    .plugins
+                    .iter()
+                    .find(|plugin| plugin.enabled && plugin.name == name)
+                    .ok_or("Plugin is missing or disabled.")?;
+                let invocation = if call.name == "plugin.call" {
+                    Some((
+                        string(args, "tool")?,
+                        args.get("arguments").cloned().unwrap_or(json!({})),
+                    ))
+                } else {
+                    None
+                };
+                crate::integrations::mcp(&self.workspace, &plugin.argv, invocation).await
             }
             "mcp.list" | "mcp.call" => {
                 crate::integrations::mcp(
@@ -492,8 +503,10 @@ impl Context {
                 )
                 .await
             }
-            "lsp.symbols" | "lsp.hover" => {
-                crate::integrations::lsp(&self.workspace, &self.lsp, call).await
+            "lsp.symbols" | "lsp.hover" | "lsp.definition" | "lsp.completion"
+            | "lsp.diagnostics" => crate::integrations::lsp(&self.workspace, &self.lsp, call).await,
+            name if name.starts_with("desktop.") && self.desktop_browser => {
+                self.desktop.execute(call).await
             }
             name if name.starts_with("browser.") => {
                 if name == "browser.screenshot" {
@@ -501,12 +514,39 @@ impl Context {
                         .save_backup(action, string(args, "path")?, None)?;
                 }
                 if self.browser.is_none() {
-                    self.browser = Some(crate::integrations::Browser::launch().await?);
+                    let session = self.browser_session;
+                    use crate::integrations::{Browser, BrowserSession};
+                    let browser = match session {
+                        BrowserSession::Firefox(port)
+                            if self.requested_browser && name == "browser.navigate" =>
+                        {
+                            Browser::open_requested_firefox(port).await
+                        }
+                        _ => Browser::open(session, self.desktop_browser).await,
+                    };
+                    self.browser = Some(match browser {
+                        Ok(browser) => browser,
+                        Err(error)
+                            if name == "browser.navigate"
+                                && session != crate::integrations::BrowserSession::Temporary =>
+                        {
+                            let browser = crate::integrations::Browser::launch(
+                                self.desktop_browser,
+                            )
+                            .await
+                            .map_err(|fallback| {
+                                format!("Signed-in browser: {error}. Temporary browser: {fallback}")
+                            })?;
+                            self.browser_fallback = true;
+                            browser
+                        }
+                        Err(error) => return Err(error),
+                    });
                 }
                 let result = self
                     .browser
                     .as_mut()
-                    .ok_or("Browser belum tersedia")?
+                    .ok_or("The browser is unavailable")?
                     .execute(call, &self.workspace)
                     .await;
                 if result.is_ok() && name == "browser.screenshot" {
@@ -515,13 +555,23 @@ impl Context {
                         .take(1024 * 1024 + 1)
                         .read_to_end(&mut bytes)?;
                     if bytes.len() > 1024 * 1024 {
-                        return Err("Screenshot terlalu besar".into());
+                        return Err("Screenshot exceeds its size limit".into());
                     }
                     self.store.backup_hash(action, &bytes)?;
                 }
-                result
+                if self.browser_fallback {
+                    result.map(|output| format!("Temporary profile in use. The signed-in browser could not be reached. Account access is unavailable. {output}"))
+                } else if self.browser_session != crate::integrations::BrowserSession::Temporary
+                    && name == "browser.navigate"
+                {
+                    result.map(|output| {
+                        format!("{} tab is active. {output}", self.browser_session.label())
+                    })
+                } else {
+                    result
+                }
             }
-            _ => Err(format!("Alat tidak dikenal: {}", call.name).into()),
+            _ => Err(format!("Unknown tool: {}", call.name).into()),
         }
     }
 }

@@ -1,78 +1,70 @@
-# Validasi native v0.3.3
+# Native validation for v0.3.3
 
-Tanggal: 13 Desember 2026. Linux Mint 22.3 amd64, NVIDIA GTX 750 Ti,
-driver NVIDIA 580.196.07, backend wgpu Vulkan. Source GTK/Libadwaita dan CSS
-UI telah dihapus. Cargo.lock tidak memuat gtk4/libadwaita/Tauri/Wry.
+Recorded December 13, 2026 on Linux Mint 22.3 amd64, an NVIDIA GTX 750 Ti,
+driver 580.196.07, and the wgpu Vulkan backend. This report documents an
+earlier release and its benchmark results.
 
-## Core dan GUI
+## Core and GUI
 
-PASS: `cargo check --locked --workspace`.
-PASS: `cargo clippy --locked --workspace --all-targets -- -D warnings`.
-PASS: `cargo test --locked --workspace` — 33 tes; satu tes systemd legacy diabaikan.
-Tambahan tes memverifikasi parameter reasoning tiap provider dan penghilangan
-parameter tersebut untuk model yang diketahui tidak mendukungnya. Tes tambahan
-memastikan Ask menunggu persetujuan dan Read Only menolak file.write/terminal.run,
-serta dua profil berjenis sama tetap terpisah setelah Edit dan restart.
+- **PASS** `cargo check --locked --workspace`
+- **PASS** `cargo clippy --locked --workspace --all-targets -- -D warnings`
+- **PASS** `cargo test --locked --workspace`. 33 tests passed and one legacy
+  systemd test was ignored. Tests covered reasoning parameters on supported
+  providers, Ask and Read Only enforcement, and profile isolation across edits
+  and restart.
+- **PASS** `python3 scripts/smoke-gui.py`. Covered settings, model discovery and
+  saving, themes, the model menu with Max reasoning effort, reasoning settings
+  in HTTP requests to a test server, provider switching, Full Access, four panel
+  states, session restoration, and cancellation. Keys stayed out of SQLite.
+  The core suite covered browser, Git, MCP, LSP, and legacy isolation.
+- **PASS** `python3 scripts/smoke-controls.py`. Covered saved access choices,
+  read-only enforcement, the Ask approval dialog, Review, shell commands, and
+  Open File through the native portal. It also checked API-key field width,
+  creating and editing three provider profiles, and restoring the selected
+  endpoint after restart.
 
-PASS: `python3 scripts/smoke-gui.py` — Settings/model discovery/save, tema,
-popup model + Reasoning Effort Max, parameter reasoning_effort pada HTTP nyata
-ke server uji, pindah provider dari popup, agent Full Access, empat keadaan panel,
-restore profil/sesi, dan cancellation. Kunci tidak masuk SQLite. Pengujian browser,
-Git, MCP/LSP legacy dan isolasi jalur legacy tetap tercakup oleh suite core.
+Provider API requests went to a local test server. Live cloud accounts,
+Secret Service keyrings, and platform hooks outside Linux were outside the
+scope of this revision's validation.
 
-PASS: `python3 scripts/smoke-controls.py` — pilihan akses tersimpan; Read Only
-memblokir penulisan tanpa dialog; Ask menunggu Allow Once atau Deny dan mengikuti
-keputusan tersebut. Review membuka diff, Terminal menulis/membaca berkas melalui
-shell host, Open File memanggil protokol FileChooser portal native dan merender
-isi berkas. API key diukur selebar Provider. Add/Edit menyimpan tiga profil,
-termasuk dua endpoint dengan jenis yang sama; popup model memilih endpoint yang
-sesuai pada HTTP nyata ke server lokal dan pilihan dipulihkan setelah restart.
+## Compact toolbar
 
-Akun/model cloud nyata tidak dipanggil selama pengujian revisi ini. API diperiksa
-melalui server lokal; Secret Service keyring nyata dan lintas platform belum diuji.
+At 1280×840, the rendered Full Access control measured 90×24 px. The project
+and model controls both measured 110×24 px, with a flexible gap between
+them. `scripts/composer_geometry.py` also checks the focused layout.
 
-## Ukuran toolbar ringkas
+## Screenshots
 
-PASS: pengukuran bitmap hasil render pada jendela 1280x840: Full Access 90x24 px,
-project dan model 110x24 px. Ruang kosong tetap ada antara project dan model.
-Pemeriksaan scripts/composer_geometry.py juga memeriksa mode fokus.
-Ini menggantikan penafsiran sebelumnya bahwa ketiganya harus sama lebar.
+The seven reference images are `output/native-state-1.png` through
+`output/native-state-4.png`, `output/native-general.png`,
+`output/native-appearance.png`, and `output/native-providers.png`.
+Additional images include `native-chat.png`, `native-agent.png`, and
+`native-light.png`.
 
-## Referensi visual
+Xvfb has no compositor. Qyroq requests native blur through winit and the KDE
+property on X11. Whether the blur appears depends on the running compositor.
 
-Tujuh layar: output/native-state-1.png sampai native-state-4.png,
-output/native-general.png, output/native-appearance.png,
-output/native-providers.png. Tambahan: native-chat.png, native-agent.png dan
-native-light.png. Tidak ada percakapan, reasoning atau pending approval palsu
-yang dimasukkan sebagai konten produk.
+## Performance
 
-Xvfb tidak mempunyai kompositor. Blur native diminta melalui winit dan atom KDE
-pada X11; adanya efek blur bergantung dukungan kompositor. Cinnamon tidak
-menjamin protokol blur tersebut. Efek yang tidak tersedia tidak diganti dengan
-gradien statis. Hook native macOS/Windows belum tervalidasi lintas target.
+These results came from v0.3.0 before the v0.3.2 layout change.
+`python3 scripts/benchmark.py --runs 10 --idle-seconds 60` ran with a warm
+cache, a 1280×900 Xvfb display, and a 1280×840 window. No model or tool was
+active. Other desktop applications ran on the test machine. The startup
+marker records the first frame. Cold-cache startup and input readiness were
+outside the scope of this measurement. MB represents 1,000,000 bytes.
 
-## Performa
+| Metric | Observed | Target | Result |
+| --- | ---: | ---: | --- |
+| Installer | About 5.6 MB | ≤15 MB | PASS |
+| Median startup | 203.097 ms | <500 ms | PASS |
+| Maximum startup, 10 samples | 221.194 ms | <500 ms | PASS |
+| Maximum launch to observed marker | 249.411 ms | <500 ms | PASS |
+| Idle CPU, one core over 60 seconds | 0.1333% | <0.5% | PASS |
+| Idle PSS | 176.081 MB | ≤50 MB | FAIL |
+| Idle RSS | 205.406 MB | ≤50 MB | FAIL |
 
-Angka berikut berasal dari build v0.3.0, sebelum koreksi layout v0.3.2.
-Benchmark resource belum diulang pada revisi tata letak ini.
-
-`python3 scripts/benchmark.py --runs 10 --idle-seconds 60`, warm cache,
-1280x900 Xvfb, jendela 1280x840, tanpa model/tool aktif. Mesin juga menjalankan
-aplikasi desktop lain. MB adalah 1.000.000 byte. Marker startup adalah event
-frame pertama; latensi kesiapan input dan cold cache belum diuji.
-
-| Metrik | Hasil | Target | Status |
-| --- | --- | --- | --- |
-| Installer | Sekitar 5,6 MB | <=15 MB | PASS |
-| Startup median | 203,097 ms | <500 ms | PASS |
-| Startup maksimum, 10 sampel | 221,194 ms | <500 ms | PASS |
-| Launch sampai marker diamati, maksimum | 249,411 ms | <500 ms | PASS |
-| CPU idle satu inti, 60 detik | 0,1333% | <0,5% | PASS |
-| RAM idle PSS | 176,081 MB | <=50 MB | FAIL |
-| RAM idle RSS | 205,406 MB | <=50 MB | FAIL |
-
-PSS membagi halaman bersama; RSS menghitung seluruh resident pages. Alokasi
-renderer/driver GPU termasuk memori proses, VRAM belum diukur tersendiri.
-Pengukuran GTK lama disimpan di output/benchmark-gtk-v0.2.json dan tidak berlaku
-untuk build native. Target RAM produk belum terpenuhi; tidak ada klaim bahwa
-migrasi GPU mempertahankan batas 50 MB. Ukuran dan SHA-256 paket final ada di dist.
+PSS apportions shared pages. RSS counts all resident pages. These
+measurements include renderer and driver allocations in process memory.
+VRAM was not measured separately. Historical GTK results are in
+`output/benchmark-gtk-v0.2.json`. The installer and its SHA-256 checksum are
+in `dist`.

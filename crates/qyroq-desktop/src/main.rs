@@ -28,13 +28,19 @@ fn main() -> std::process::ExitCode {
         log::set_max_level(log::LevelFilter::Info);
     }
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
-    if arguments.first().is_some_and(|s| s == "--run-workflow") {
+    if let Some(mode @ ("--run-workflow" | "--run-scheduled-workflow")) =
+        arguments.first().map(String::as_str)
+    {
         let result = arguments
             .get(1)
             .ok_or("Missing workflow ID")
             .and_then(|s| s.parse::<i64>().map_err(|_| "Invalid workflow ID"))
             .map_err(|e| -> qyroq_core::Error { e.into() })
-            .and_then(qyroq_core::automation::headless);
+            .and_then(if mode == "--run-scheduled-workflow" {
+                qyroq_core::automation::headless_scheduled
+            } else {
+                qyroq_core::automation::headless
+            });
         return match result {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(e) => {
@@ -62,7 +68,7 @@ fn main() -> std::process::ExitCode {
                 && let Ok(exe) = std::env::current_exe()
             {
                 use std::os::unix::process::CommandExt;
-                eprintln!("Qyroq: Vulkan gagal; mencoba kembali dengan OpenGL.");
+                eprintln!("Qyroq: Vulkan failed. Retrying with OpenGL.");
                 let error = std::process::Command::new(exe)
                     .args(&arguments)
                     .env("WGPU_BACKEND", "gl")

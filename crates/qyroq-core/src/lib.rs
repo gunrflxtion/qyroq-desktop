@@ -1,10 +1,14 @@
 pub mod agent;
 pub mod automation;
+pub mod checkpoints;
+pub mod cloud_sync;
+pub mod desktop;
 pub mod engine;
 pub mod hybrid;
 pub mod integrations;
 mod native_tools;
 mod persistence;
+pub mod plugins;
 pub mod provider;
 pub mod sandbox;
 pub mod store;
@@ -26,7 +30,6 @@ pub struct Message {
     pub content: String,
 }
 
-pub const SYSTEM_PROMPT: &str = "Anda Qyroq, asisten AI desktop. Jawab dalam bahasa Indonesia. \
-    Mode Chat hanya percakapan: Anda tidak dapat membaca berkas, menjalankan perintah, \
-    mengubah komputer, atau menelusuri web. Jangan mengklaim telah menjalankan tindakan. \
-    Berikan rencana yang jelas jika pengguna meminta tindakan.";
+pub const SYSTEM_PROMPT: &str = "You are Qyroq, a desktop AI assistant. Respond in English. \
+    Chat mode supports conversation only. You cannot read files, execute commands, change the computer, \
+    or browse the web. Only describe actions you actually performed. If the user requests an action, provide a clear plan.";

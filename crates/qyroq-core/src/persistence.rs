@@ -41,7 +41,7 @@ impl Store {
             |r| r.get(0),
         )?;
         if bound != scope {
-            return Err("Workspace tugas tidak boleh berubah setelah eksekusi dimulai".into());
+            return Err("The workspace cannot change after the task starts".into());
         }
         Ok(())
     }
@@ -96,7 +96,7 @@ impl Store {
     }
     pub fn remember(&self, scope: &str, content: &str) -> Result<i64> {
         if content.len() > 8192 || content.trim().is_empty() {
-            return Err("Memori harus 1–8192 byte".into());
+            return Err("Memory entries must be 1–8192 bytes".into());
         }
         let count: u32 =
             self.0
@@ -104,7 +104,7 @@ impl Store {
                     r.get(0)
                 })?;
         if count >= 1000 {
-            return Err("Batas 1000 catatan per workspace tercapai".into());
+            return Err("This workspace has reached its 1,000-entry memory limit".into());
         }
         self.0.execute(
             "INSERT INTO memory(scope,content) VALUES (?,?)",
@@ -172,7 +172,7 @@ impl Store {
     pub fn cost_summary(&self, run: Option<i64>) -> Result<String> {
         let (count,input,output,actual,reserved,unknown):(i64,i64,i64,i64,i64,i64)=self.0.query_row("SELECT count(*),coalesce(sum(input_tokens),0),coalesce(sum(output_tokens),0),coalesce(sum(actual_microusd),0),coalesce(sum(CASE WHEN actual_microusd IS NULL THEN reserved_microusd ELSE 0 END),0),coalesce(sum(actual_microusd IS NULL),0) FROM usage WHERE ?1 IS NULL OR run_id=?1",[run],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?;
         Ok(format!(
-            "{count} panggilan tercatat · {input} input / {output} output token dilaporkan · {actual} microUSD menurut tarif pengguna · {unknown} panggilan tanpa biaya aktual, reservasi {reserved} microUSD"
+            "{count} calls recorded · {input} input / {output} output tokens reported · {actual} microUSD at configured rates · {unknown} calls without a reported cost, with {reserved} microUSD reserved"
         ))
     }
     pub fn has_usage(&self, run: i64) -> Result<bool> {

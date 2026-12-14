@@ -18,13 +18,36 @@ pub(super) async fn open_file(workspace: PathBuf) -> Result<Option<(PathBuf, Str
     .map_err(|e| e.to_string())?
 }
 
-pub(super) async fn review(workspace: PathBuf) -> Result<String, String> {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GitView {
+    Status,
+    #[default]
+    Changes,
+    Staged,
+    History,
+}
+
+impl GitView {
+    pub(super) const ALL: [(Self, &'static str); 4] = [
+        (Self::Status, "Status"),
+        (Self::Changes, "Changes"),
+        (Self::Staged, "Staged"),
+        (Self::History, "History"),
+    ];
+}
+
+pub(super) async fn review(workspace: PathBuf, view: GitView) -> Result<String, String> {
     async fn git(
         workspace: &std::path::Path,
         args: &[&str],
     ) -> Result<std::process::Output, String> {
         let mut command = tokio::process::Command::new("git");
-        command.current_dir(workspace).env("LC_ALL", "C").args(args);
+        command
+            .current_dir(workspace)
+            .env("LC_ALL", "C")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .args(["--no-pager", "-c", "core.fsmonitor=false"])
+            .args(args);
         qyroq_core::sandbox::capture(command, 10)
             .await
             .map_err(|e| e.to_string())
@@ -41,26 +64,46 @@ pub(super) async fn review(workspace: PathBuf) -> Result<String, String> {
     if check.stdout != b"true\n" {
         return Ok("This folder has no Git working tree.".into());
     }
-    let output = git(
-        &workspace,
-        &["diff", "--no-color", "--no-ext-diff", "--no-textconv"],
-    )
-    .await?;
+    let (args, empty): (&[&str], _) = match view {
+        GitView::Status => (
+            &["status", "--short", "--branch", "--untracked-files=normal"],
+            "Working tree clean.",
+        ),
+        GitView::Changes => (
+            &["diff", "--no-color", "--no-ext-diff", "--no-textconv"],
+            "No unstaged changes.",
+        ),
+        GitView::Staged => (
+            &[
+                "diff",
+                "--cached",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+            ],
+            "No staged changes.",
+        ),
+        GitView::History => (
+            &["log", "-20", "--format=%h  %as  %s", "--date=short"],
+            "No commits yet.",
+        ),
+    };
+    if view == GitView::History
+        && !git(&workspace, &["rev-parse", "--verify", "HEAD"])
+            .await?
+            .status
+            .success()
+    {
+        return Ok(empty.into());
+    }
+    let output = git(&workspace, args).await?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
     }
     if output.stdout.is_empty() {
-        return Ok("No unstaged changes.".into());
+        return Ok(empty.into());
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-pub(super) async fn command(workspace: PathBuf, input: String) -> Result<String, String> {
-    let mut command = tokio::process::Command::new("/bin/sh");
-    command.args(["-c", &input]).current_dir(workspace);
-    qyroq_core::sandbox::output(command, 30)
-        .await
-        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -72,7 +115,7 @@ mod tests {
         let workspace = std::env::temp_dir().join(format!("qyroq-review-{}", std::process::id()));
         std::fs::create_dir(&workspace).unwrap();
         assert_eq!(
-            review(workspace.clone()).await.unwrap(),
+            review(workspace.clone(), GitView::Changes).await.unwrap(),
             "This folder is not a Git repository."
         );
         let git = |args: &[&str]| {
@@ -86,20 +129,33 @@ mod tests {
         };
         assert!(git(&["init", "--quiet"]));
         assert_eq!(
-            review(workspace.clone()).await.unwrap(),
+            review(workspace.clone(), GitView::Changes).await.unwrap(),
             "No unstaged changes."
         );
         std::fs::write(workspace.join("note"), "before\n").unwrap();
         assert!(git(&["add", "note"]));
         std::fs::write(workspace.join("note"), "after\n").unwrap();
-        let diff = review(workspace.clone()).await.unwrap();
+        let diff = review(workspace.clone(), GitView::Changes).await.unwrap();
         assert!(diff.starts_with("diff --git a/note b/note"));
         assert!(diff.contains("-before\n+after"));
+        let staged = review(workspace.clone(), GitView::Staged).await.unwrap();
+        assert!(staged.contains("+before"));
+        assert!(!staged.contains("+after"));
+        assert!(
+            review(workspace.clone(), GitView::Status)
+                .await
+                .unwrap()
+                .contains("AM note")
+        );
+        assert_eq!(
+            review(workspace.clone(), GitView::History).await.unwrap(),
+            "No commits yet."
+        );
         std::fs::remove_dir_all(workspace).unwrap();
     }
 
     #[test]
-    fn switching_panels_ignores_late_results_and_keeps_the_terminal_prompt() {
+    fn switching_panels_ignores_late_results() {
         let root = std::env::temp_dir().join(format!("qyroq-panel-state-{}", std::process::id()));
         let database = root.join("qyroq.db");
         let store = Store::open(&database).unwrap();
@@ -109,9 +165,6 @@ mod tests {
         let _ = app.update(Message::Terminal);
         let _ = app.update(Message::DiffResult(review, Ok("outdated".into())));
         assert!(matches!(app.workspace_panel, WorkspacePanel::Terminal));
-        let _ = app.update(Message::TerminalEdit(text_editor::Action::Edit(
-            text_editor::Edit::Insert('x'),
-        )));
         let _ = app.update(Message::OpenFile);
         let file = app.panel_request;
         let _ = app.update(Message::Diff);
@@ -130,7 +183,7 @@ mod tests {
             matches!(&app.workspace_panel, WorkspacePanel::Review { text, .. } if text == "current")
         );
         let _ = app.update(Message::Terminal);
-        assert_eq!(app.terminal_editor.text(), "$ x");
+        assert!(app.terminal.is_some());
         let _ = app.update(Message::OpenFile);
         let request = app.panel_request;
         let _ = app.update(Message::Dismiss);

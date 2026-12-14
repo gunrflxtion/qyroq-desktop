@@ -10,7 +10,7 @@ async fn real_rust_analyzer_hover_and_sandboxed_cargo_test() {
     .unwrap();
     std::fs::write(
         root.join("src/lib.rs"),
-        "pub fn add(x: i32) -> i32 { x + 1 }\n#[test] fn works() { assert_eq!(add(1), 2); }\n",
+        "pub fn add(x: i32) -> i32 { x + 1 }\npub fn call_add() -> i32 { add(1) }\n#[test] fn works() { assert_eq!(call_add(), 2); }\n",
     )
     .unwrap();
     let result = async {
@@ -35,6 +35,27 @@ async fn real_rust_analyzer_hover_and_sandboxed_cargo_test() {
         )
         .await?;
         assert!(hover.contains("add"), "{hover}");
+        let definition = integrations::lsp(
+            &root,
+            &["rust-analyzer".into()],
+            &Call {
+                name: "lsp.definition".into(),
+                arguments: serde_json::json!({"path":"src/lib.rs","line":1,"character":27}),
+            },
+        )
+        .await?;
+        let locations: serde_json::Value = serde_json::from_str(&definition)?;
+        let location = locations
+            .as_array()
+            .and_then(|locations| locations.first())
+            .unwrap_or(&locations);
+        assert_eq!(
+            location
+                .pointer("/range/start/line")
+                .and_then(serde_json::Value::as_u64),
+            Some(0),
+            "{definition}"
+        );
         Ok::<_, qyroq_core::Error>(())
     }
     .await;

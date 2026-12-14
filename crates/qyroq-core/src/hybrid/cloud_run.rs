@@ -55,10 +55,10 @@ pub(super) async fn run(job: &str, client_id: String, argv: &[String]) -> Result
             .iter()
             .any(|arg| arg.len() > 16384 || arg.contains('\0'))
     {
-        return Err("Argumen Cloud Run tidak valid".into());
+        return Err("Invalid Cloud Run arguments".into());
     }
     if client_id.is_empty() {
-        return Err("Hubungkan akun Google di menu Hybrid".into());
+        return Err("Connect your Google account in Hybrid".into());
     }
     let oauth = OAuthClient {
         client_id,
@@ -86,16 +86,13 @@ async fn run_job(
         .bearer_auth(token)
         .json(&json!({"overrides":{"containerOverrides":[{"args":argv}],"taskCount":1,"timeout":"120s"}}))
         .send().await?.error_for_status()?.json().await?;
-    let prefix = job
-        .rsplit_once("/jobs/")
-        .ok_or("Cloud Run Job tidak valid")?
-        .0;
+    let prefix = job.rsplit_once("/jobs/").ok_or("Invalid Cloud Run job")?.0;
     let operation_name = operation.name.clone();
     if !operation_name
         .strip_prefix(&format!("{prefix}/operations/"))
         .is_some_and(resource_id)
     {
-        return Err("Nama operasi Cloud Run tidak valid".into());
+        return Err("Invalid Cloud Run operation name".into());
     }
     while !operation.done {
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -108,21 +105,21 @@ async fn run_job(
             .json()
             .await?;
         if operation.name != operation_name {
-            return Err("Identitas operasi Cloud Run berubah".into());
+            return Err("The Cloud Run operation ID changed".into());
         }
     }
     if operation.error.is_some() {
-        return Err(format!("Eksekusi Cloud Run gagal ({operation_name})").into());
+        return Err(format!("Cloud Run execution failed ({operation_name})").into());
     }
     let execution = operation
         .response
-        .ok_or("Cloud Run tidak mengembalikan eksekusi")?;
+        .ok_or("Cloud Run did not return an execution")?;
     let job_name = job.rsplit('/').next().unwrap_or_default();
     let execution_id = execution
         .name
         .strip_prefix(&format!("{prefix}/executions/"))
         .filter(|name| resource_id(name) && name.starts_with(&format!("{job_name}-")))
-        .ok_or("Nama eksekusi Cloud Run tidak cocok dengan job")?;
+        .ok_or("The Cloud Run execution name does not match the job")?;
     let filter = format!(
         r#"resource.type="cloud_run_job" AND resource.labels.job_name="{job_name}" AND labels."run.googleapis.com/execution_name"="{execution_id}""#
     );
@@ -139,7 +136,7 @@ async fn run_job(
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             if bytes.len() + chunk.len() > 512 * 1024 {
-                return Err("Respons log Cloud Run melebihi 512 KiB".into());
+                return Err("Cloud Run log response exceeds 512 KiB".into());
             }
             bytes.extend_from_slice(&chunk);
         }

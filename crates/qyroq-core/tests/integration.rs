@@ -180,16 +180,16 @@ async fn team_uses_independent_planner_reviewer_and_executor_contexts() {
     let observed = roles.clone();
     let server = Mock::new(move |request| {
         let system = request["messages"][0]["content"].as_str().unwrap();
-        let role = if system.contains("Anda Planner") {
+        let role = if system.contains("You are the Qyroq Planner") {
             "planner"
-        } else if system.contains("Anda Reviewer") {
+        } else if system.contains("You are the Qyroq Reviewer") {
             "reviewer"
         } else {
             "executor"
         };
         observed.lock().unwrap().push(role.to_string());
         let content = if role == "executor" {
-            json!({"kind":"done","summary":"Analisis tim selesai tanpa perubahan berkas","success":true}).to_string()
+            json!({"kind":"done","summary":"Team analysis completed without file changes","success":true}).to_string()
         } else {
             format!("{role} independent analysis")
         };
@@ -207,7 +207,7 @@ async fn team_uses_independent_planner_reviewer_and_executor_contexts() {
         config(server.url.clone()),
         vec![Message {
             role: "user".into(),
-            content: "Analisis proyek tanpa mengubah berkas".into(),
+            content: "Analyze the project without editing files".into(),
         }],
         options,
         f.db.clone(),
@@ -235,7 +235,7 @@ async fn unattended_agent_workflow_respects_exact_grants() {
             }
             1 => json!({"kind":"tool","name":"file.read","arguments":{"path":"scheduled.txt"}}),
             _ => {
-                json!({"kind":"done","summary":"Tulisan diverifikasi dengan pembacaan kembali","success":true})
+                json!({"kind":"done","summary":"Verified the write by reading the file back","success":true})
             }
         };
         json!({"message":{"content":decision.to_string()},"prompt_eval_count":100,"eval_count":20})
@@ -250,7 +250,7 @@ async fn unattended_agent_workflow_respects_exact_grants() {
             after: vec![],
             tool: call(
                 "agent.run",
-                json!({"goal":"Buat scheduled.txt lalu verifikasi","provider":config(server.url.clone()),"options":{"grants":{"write_paths":["scheduled.txt"]}}}),
+                json!({"goal":"Create scheduled.txt and verify it","provider":config(server.url.clone()),"options":{"grants":{"write_paths":["scheduled.txt"]}}}),
             ),
         }],
     };
@@ -293,7 +293,7 @@ async fn unattended_agent_workflow_respects_exact_grants() {
         .await
         .unwrap_err()
         .to_string()
-        .contains("di luar izin")
+        .contains("outside workflow permissions")
     );
     assert!(!f.work.join("forbidden.txt").exists());
 }
@@ -384,7 +384,7 @@ async fn concurrent_workflow_is_locked_and_cancelled_action_requires_review() {
                     .await
                     .unwrap_err()
                     .to_string()
-                    .contains("sedang berjalan")
+                    .contains("already running")
             );
             cancel.send(true).unwrap();
         }
@@ -599,7 +599,7 @@ async fn agent_compaction_keeps_current_goal_and_journal_access() {
     let server = Mock::new(move |request| {
         let messages = request["messages"].as_array().unwrap();
         let last = messages.last().unwrap()["content"].as_str().unwrap();
-        assert!(last == "current goal" || last.starts_with("Belum ada tindakan"));
+        assert!(last == "current goal" || last.starts_with("No actions"));
         assert!(
             messages
                 .iter()
@@ -646,7 +646,7 @@ async fn agent_compaction_keeps_current_goal_and_journal_access() {
     assert!(
         receive
             .try_iter()
-            .any(|event| matches!(event,Event::Progress(text) if text.contains("Konteks lama")))
+            .any(|event| matches!(event,Event::Progress(text) if text.contains("Older context")))
     );
 }
 
@@ -745,7 +745,7 @@ async fn memory_scope_workflow_order_and_execution() {
     let id = store.save_workflow(&workflow, true).unwrap();
     let (events, _) = mpsc::channel();
     let output = automation::run(&f.db, id, events).await.unwrap();
-    assert!(output.content.contains("selesai"));
+    assert!(output.content.contains("completed"));
     assert_eq!(
         fs::read_to_string(f.work.join("result.txt")).unwrap(),
         "ready"
@@ -770,7 +770,7 @@ async fn autonomous_agent_executes_reviewed_tools_and_records_usage() {
                 json!({"kind":"tool","name":"terminal.run","arguments":{"argv":["cat","agent.txt"]}})
             }
             _ => {
-                json!({"kind":"done","summary":"Berkas ditulis dan dibaca kembali melalui terminal.","success":true})
+                json!({"kind":"done","summary":"Wrote and read the file in the terminal.","success":true})
             }
         };
         json!({"message":{"content":decision.to_string()},"prompt_eval_count":100,"eval_count":20})
@@ -786,7 +786,7 @@ async fn autonomous_agent_executes_reviewed_tools_and_records_usage() {
         let mut count = 0;
         while let Ok(event) = receive.recv() {
             if let Event::Permission { response, .. } = event {
-                response.send(true).unwrap();
+                response.send(agent::Approval::Allow).unwrap();
                 count += 1;
             }
         }
@@ -797,7 +797,7 @@ async fn autonomous_agent_executes_reviewed_tools_and_records_usage() {
         config(server.url.clone()),
         vec![Message {
             role: "user".into(),
-            content: "Buat agent.txt lalu verifikasi".into(),
+            content: "Create agent.txt and verify it".into(),
         }],
         options,
         f.db.clone(),
@@ -825,7 +825,7 @@ async fn permission_denial_never_executes_write() {
     let (send, receive) = mpsc::channel();
     let reviewer = std::thread::spawn(move || {
         if let Event::Permission { response, .. } = receive.recv().unwrap() {
-            response.send(false).unwrap();
+            response.send(agent::Approval::Deny).unwrap();
         }
     });
     let result = agent::perform(
@@ -838,7 +838,7 @@ async fn permission_denial_never_executes_write() {
     .await
     .unwrap();
     reviewer.join().unwrap();
-    assert!(result.contains("ditolak"));
+    assert!(result.contains("declined"));
     assert!(!f.work.join("denied.txt").exists());
     assert!(context.store.journal(run).unwrap()[0].contains("denied"));
 }
@@ -870,6 +870,49 @@ while True:
     fs::write(f.work.join("rpc.py"), script).unwrap();
     let path = f.work.join("rpc.py").to_string_lossy().to_string();
     let mcp = vec!["python3".into(), path.clone(), "mcp".into()];
+    let (_store, run) = f.run();
+    let mut context = f.context(run);
+    context.plugins = qyroq_core::plugins::parse(
+        &json!([
+            {"name":"fixture","argv":mcp,"enabled":true},
+            {"name":"disabled","argv":["python3"],"enabled":false}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        context
+            .execute(&call("plugin.list", json!({})), 0)
+            .await
+            .unwrap(),
+        "[\"fixture\"]"
+    );
+    assert!(
+        context
+            .execute(&call("plugin.tools", json!({"plugin":"fixture"})), 0)
+            .await
+            .unwrap()
+            .contains("echo")
+    );
+    assert!(
+        context
+            .execute(
+                &call(
+                    "plugin.call",
+                    json!({"plugin":"fixture","tool":"echo","arguments":{}})
+                ),
+                0
+            )
+            .await
+            .unwrap()
+            .contains("mcp works")
+    );
+    assert!(
+        context
+            .execute(&call("plugin.tools", json!({"plugin":"disabled"})), 0)
+            .await
+            .is_err()
+    );
     let lsp = vec!["python3".into(), path, "lsp".into()];
     assert!(
         qyroq_core::integrations::mcp(&f.work, &mcp, None)
@@ -888,6 +931,77 @@ while True:
             .await
             .unwrap()
             .contains("symbol")
+    );
+}
+
+#[tokio::test]
+async fn native_workspace_checkpoints_restore_scoped_changes() {
+    use qyroq_core::checkpoints;
+
+    let f = Fixture::new();
+    let (store, run) = f.run();
+    let session = store.sessions().unwrap()[0].id;
+    let edited = f.work.join("note.txt");
+    let created = f.work.join("nested/new.txt");
+    fs::write(&edited, "before").unwrap();
+    let mut context = f.context(run);
+    context.full_access = true;
+    let (events, _receiver) = mpsc::channel();
+    for request in [
+        call(
+            "file.patch",
+            json!({"path":edited,"old":"before","new":"after"}),
+        ),
+        call(
+            "file.write",
+            json!({"path":"nested/new.txt","content":"new"}),
+        ),
+    ] {
+        agent::perform(&mut context, &request, true, true, &events)
+            .await
+            .unwrap();
+    }
+
+    let entries = checkpoints::list(&store, &f.work, session).unwrap();
+    let [new, patch] = entries.as_slice() else {
+        panic!("Expected two checkpoints, got {entries:?}");
+    };
+    assert_eq!(
+        (new.path.as_str(), new.created_file),
+        ("nested/new.txt", true)
+    );
+    assert_eq!(
+        (patch.path.as_str(), patch.created_file),
+        ("note.txt", false)
+    );
+    assert!(checkpoints::restore(&store, &f.work, session, patch.action_id).is_err());
+    store.fail_run(run, true, "fixture finished").unwrap();
+    let other_session = store.create_session().unwrap();
+    assert!(
+        checkpoints::list(&store, &f.work, other_session)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(checkpoints::restore(&store, &f.work, other_session, patch.action_id).is_err());
+
+    assert_eq!(fs::read_to_string(&edited).unwrap(), "after");
+    fs::write(&edited, "manual edit").unwrap();
+    let error = checkpoints::restore(&store, &f.work, session, patch.action_id).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("File changed after the checkpoint")
+    );
+    assert_eq!(fs::read_to_string(&edited).unwrap(), "manual edit");
+    fs::write(&edited, "after").unwrap();
+    checkpoints::restore(&store, &f.work, session, patch.action_id).unwrap();
+    assert_eq!(fs::read_to_string(&edited).unwrap(), "before");
+    checkpoints::restore(&store, &f.work, session, new.action_id).unwrap();
+    assert!(!created.exists());
+    assert!(
+        checkpoints::list(&store, &f.work, session)
+            .unwrap()
+            .is_empty()
     );
 }
 
@@ -1029,7 +1143,13 @@ async fn native_access_modes_enforce_read_only_and_ask_before_edit() {
                     if count == 0 {
                         assert!(!prompt_target.exists());
                     }
-                    response.send(approval).unwrap();
+                    response
+                        .send(if approval {
+                            agent::Approval::Allow
+                        } else {
+                            agent::Approval::Deny
+                        })
+                        .unwrap();
                     count += 1;
                 }
             }
@@ -1103,4 +1223,191 @@ async fn hybrid_terminal_never_replays_a_cloud_failure_locally() {
         fs::read_to_string(fixture.work.join("local.txt")).unwrap(),
         "ok"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn desktop_agent_accepts_plain_chat_without_executing_embedded_json() {
+    let fixture = Fixture::new();
+    let (store, run) = fixture.run();
+    let plain = "Hi! Here is an example, not a command: {\"kind\":\"tool\",\"name\":\"file.write\",\"arguments\":{\"path\":\"unexpected.txt\",\"content\":\"x\"}}";
+    let server = Mock::new(
+        move |_| json!({"message":{"content":plain},"prompt_eval_count":10,"eval_count":20}),
+    );
+    let (events, _) = mpsc::channel();
+    let (_cancel, watch) = tokio::sync::watch::channel(false);
+    let reply = agent::run(
+        config(server.url.clone()),
+        vec![Message {
+            role: "user".into(),
+            content: "Hello".into(),
+        }],
+        Options {
+            workspace: fixture.work.clone(),
+            full_access: true,
+            conversational: true,
+            max_steps: 1,
+            ..Default::default()
+        },
+        fixture.db.clone(),
+        run,
+        watch,
+        events,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply.content, plain);
+    assert_eq!(store.action_count(run).unwrap(), 0);
+    assert!(!fixture.work.join("unexpected.txt").exists());
+}
+
+#[tokio::test]
+async fn desktop_agent_repairs_printed_calls_without_executing_them() {
+    let fixture = Fixture::new();
+    let (store, run) = fixture.run();
+    fs::write(fixture.work.join("example.txt"), "verified contents").unwrap();
+    let step = std::sync::atomic::AtomicUsize::new(0);
+    let server = Mock::new(move |request| {
+        let messages = request["messages"].as_array().unwrap();
+        let last = messages.last().unwrap()["content"].as_str().unwrap();
+        let content = match step.fetch_add(1, Ordering::SeqCst) {
+            0 => r#"I will run {"kind":"tool","name":"file.write","arguments":{"path":"unexpected.txt","content":"x"}}"#.into(),
+            1 => {
+                assert!(last.contains("none of those actions ran"), "{last}");
+                json!({"kind":"tool","name":"file.read","arguments":{"path":"example.txt"}}).to_string()
+            }
+            _ => {
+                assert!(last.contains("verified contents"), "{last}");
+                json!({"kind":"done","summary":"Read verified contents","success":true}).to_string()
+            }
+        };
+        json!({"message":{"content":content},"prompt_eval_count":10,"eval_count":20})
+    });
+    let (events, _receiver) = mpsc::channel();
+    let (_cancel, watch) = tokio::sync::watch::channel(false);
+    let reply = agent::run(
+        config(server.url.clone()),
+        vec![Message {
+            role: "user".into(),
+            content: "Read example.txt".into(),
+        }],
+        Options {
+            workspace: fixture.work.clone(),
+            full_access: true,
+            conversational: true,
+            desktop_browser: true,
+            ..Default::default()
+        },
+        fixture.db.clone(),
+        run,
+        watch,
+        events,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply.content, "Read verified contents");
+    assert_eq!(store.action_count(run).unwrap(), 1);
+    assert!(!fixture.work.join("unexpected.txt").exists());
+}
+
+#[tokio::test]
+async fn desktop_agent_requests_browser_approval_before_contacting_provider() {
+    let fixture = Fixture::new();
+    let (_store, run) = fixture.run();
+    let url = "https://example.invalid/post?id=1";
+    let (events, receiver) = mpsc::channel();
+    let (_cancel, watch) = tokio::sync::watch::channel(false);
+    let response = async {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(Event::Permission {
+                    tool,
+                    arguments,
+                    response,
+                    ..
+                }) = receiver.try_recv()
+                {
+                    assert_eq!(tool, "browser.navigate");
+                    assert_eq!(arguments["arguments"]["url"], url);
+                    response.send(agent::Approval::Deny).unwrap();
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    let (result, _) = tokio::join!(
+        agent::run(
+            config("http://127.0.0.1:1".into()),
+            vec![Message {
+                role: "user".into(),
+                content: url.into()
+            }],
+            Options {
+                workspace: fixture.work.clone(),
+                full_access: true,
+                conversational: true,
+                desktop_browser: true,
+                ..Default::default()
+            },
+            fixture.db.clone(),
+            run,
+            watch,
+            events,
+        ),
+        response,
+    );
+    assert!(result.unwrap_err().to_string().contains("Action denied"));
+}
+
+#[tokio::test]
+async fn desktop_full_access_requires_a_new_approval_for_each_mutation() {
+    let fixture = Fixture::new();
+    let (_store, run) = fixture.run();
+    let mut context = fixture.context(run);
+    context.full_access = true;
+    context.desktop_browser = true;
+    let (events, receiver) = mpsc::channel();
+
+    for (file, approved) in [("first.txt", true), ("second.txt", false)] {
+        let tool = call(
+            "file.write",
+            json!({"path":file,"content":"approved fixture"}),
+        );
+        let result_path = fixture.work.join(file);
+        let respond = async {
+            let event = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Ok(Event::Permission {
+                        arguments,
+                        response,
+                        ..
+                    }) = receiver.try_recv()
+                    {
+                        break (arguments, response);
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(event.0["arguments"]["path"], file);
+            assert!(!result_path.exists());
+            event
+                .1
+                .send(if approved {
+                    agent::Approval::Allow
+                } else {
+                    agent::Approval::Deny
+                })
+                .unwrap();
+        };
+        let (result, _) = tokio::join!(
+            agent::perform(&mut context, &tool, true, true, &events),
+            respond
+        );
+        assert_eq!(result.is_ok(), approved);
+        assert_eq!(result_path.exists(), approved);
+    }
 }

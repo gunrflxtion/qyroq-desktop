@@ -1,24 +1,31 @@
-# Model eksekusi v1
+# Execution and data handling
 
-Agent desktop v1 mempunyai Full Access sesuai desain produk. Perintah memakai
-akun pengguna, workspace sebagai current directory, filesystem dan jaringan host.
-Berkas boleh memakai path absolut atau relatif di luar workspace. Tidak ada
-Bubblewrap, permission prompt atau grant per tindakan pada jalur UI ini.
-Full Access bukan root; hak administrator tidak ditambahkan aplikasi.
+Full Access runs agent tools as the desktop user with host filesystem and
+network access. The selected workspace is the working directory. This mode
+can open absolute paths and paths outside the workspace. The interactive
+agent requests one approval per important action, including writes, terminal
+commands, browser actions, and desktop app access. Desktop drafts and their
+submission are approved separately. Read Only permits file and Git reads
+and desktop inspection with approval.
 
-Alat mempunyai batas ukuran/timeout, jurnal SQLite dan pembatalan proses.
-Pembatalan tidak membatalkan efek yang sudah terjadi pada disk/jaringan.
-Perubahan file v1 tidak menjanjikan checkpoint/undo. Data alat dan lampiran adalah
-data tidak tepercaya; model tetap harus mengikuti tugas pengguna.
+Tools have size and timeout limits and record actions in the SQLite journal.
+Stopping a task cancels its managed processes. Effects already applied to
+disk or the network can still be present. Checkpoints record supported
+workspace file edits. Treat tool output and attachments as untrusted data.
 
-API key disimpan di Secret Service per endpoint, bukan SQLite. Env
-QYROQ_API_KEY adalah override eksplisit. HTTP hanya untuk loopback; HTTPS wajib
-untuk endpoint lain. Redirect API dibatasi sesuai transport. Log UI tidak
-menampilkan key. Database dan folder data tetap 0600/0700; belum dienkripsi.
+Provider API keys and GitHub credentials are stored in Secret Service.
+`QYROQ_API_KEY` is an explicit override. HTTPS is required for remote provider
+endpoints. HTTP is allowed only on loopback. SQLite data and its directory use
+0600 and 0700 permissions respectively. Local database contents are stored
+without encryption. GitHub Cloud Sync sends selected preferences, chat text,
+and provider profiles to the configured private repository.
 
-Browser memakai profil sementara dan mekanisme sandbox internal browser sendiri.
-Akses agent ke host tetap penuh. Tidak ada pengambilalihan profil browser pribadi.
+Temporary browser tasks use a separate Chrome profile. For a signed-in
+task, the user selects Chrome or Firefox for the next run. Qyroq connects
+over loopback and creates a dedicated tab. The browser manages its
+credentials. The action journal omits text entered into the signed-in tab,
+text read from it, and navigation URL details beyond the origin.
 
-Eksperimen Phase 2/runner workflow lama masih memakai grant dan sandbox lama.
-Jangan menyamakan jaminan jalur itu dengan Full Access di desktop v1. MCP/LSP,
-scheduler, checkpoint dan memory tidak menjadi kontrol Settings v1.
+File steps in scheduled workflows are limited to their workspace. Managed
+workflow Git tools and local MCP plugins run in the sandbox. User systemd
+timers run with the account that enabled them.

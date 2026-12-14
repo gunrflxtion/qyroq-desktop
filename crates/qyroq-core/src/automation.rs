@@ -5,7 +5,7 @@ use crate::{
     store::Store,
     tools::{Call, Context},
 };
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
@@ -39,12 +39,12 @@ impl Workflow {
             || self.steps.is_empty()
             || self.steps.len() > 32
         {
-            return Err("Workflow harus memiliki nama dan 1–32 langkah".into());
+            return Err("A workflow needs a name and 1–32 steps".into());
         }
         let mut ids = HashSet::new();
         for step in &self.steps {
             if step.id.is_empty() || !ids.insert(step.id.clone()) {
-                return Err("ID langkah harus unik dan tidak kosong".into());
+                return Err("Step IDs must be unique and nonempty".into());
             }
         }
         if self
@@ -52,7 +52,7 @@ impl Workflow {
             .iter()
             .any(|step| step.after.iter().any(|id| !ids.contains(id)))
         {
-            return Err("Dependensi workflow tidak ditemukan".into());
+            return Err("A workflow dependency is missing".into());
         }
         let mut done = HashSet::new();
         let mut order = vec![];
@@ -65,12 +65,26 @@ impl Workflow {
                 }
             }
             if order.len() == before {
-                return Err("Workflow memiliki siklus".into());
+                return Err("The workflow contains a dependency cycle".into());
             }
         }
         Ok(order)
     }
 }
+#[derive(Debug, Clone, Default)]
+pub struct Schedule {
+    pub calendar: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct LastRun {
+    pub state: String,
+    pub detail: String,
+    pub actions: Vec<String>,
+    pub needs_review: bool,
+}
+
 impl Store {
     pub fn acknowledge_workflow(&self, id: i64) -> Result<()> {
         self.recover()?;
@@ -83,19 +97,13 @@ impl Store {
                     r.get(0)
                 })?;
         if running {
-            return Err("Workflow masih berjalan".into());
+            return Err("The workflow is still running".into());
         }
-        self.0.execute("UPDATE actions SET state='reviewed',output=output||char(10)||'Pengguna meninjau ketidakpastian; eksekusi berikutnya diizinkan.' WHERE run_id=? AND state='uncertain'",[run])?;
+        self.0.execute("UPDATE actions SET state='reviewed',output=output||char(10)||'The user reviewed the action and allowed the next run.' WHERE run_id=? AND state='uncertain'",[run])?;
         Ok(())
     }
     pub fn save_workflow(&self, workflow: &Workflow, approved: bool) -> Result<i64> {
-        workflow.order()?;
-        let workspace = workflow.workspace.canonicalize()?;
-        if !workspace.is_dir() || workspace == Path::new("/") {
-            return Err("Workspace tidak valid".into());
-        }
-        let mut workflow = workflow.clone();
-        workflow.workspace = workspace;
+        let workflow = validated(workflow)?;
         self.0.execute(
             "INSERT INTO workflows(name,workspace,spec,approved) VALUES (?,?,?,?)",
             params![
@@ -107,6 +115,95 @@ impl Store {
         )?;
         Ok(self.0.last_insert_rowid())
     }
+    pub fn update_workflow(&self, id: i64, workflow: &Workflow) -> Result<()> {
+        let workflow = validated(workflow)?;
+        self.recover()?;
+        let holder: Option<(u32, String)> = self
+            .0
+            .query_row(
+                "SELECT pid,identity FROM workflow_locks WHERE workflow_id=?",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((pid, identity)) = holder
+            && crate::persistence::process_identity(pid).as_ref() != Some(&identity)
+        {
+            self.0.execute(
+                "DELETE FROM workflow_locks WHERE workflow_id=? AND identity=?",
+                params![id, identity],
+            )?;
+        }
+        let changed = self.0.execute(
+            "UPDATE workflows SET name=?2,workspace=?3,spec=?4,approved=1
+             WHERE id=?1 AND NOT EXISTS (SELECT 1 FROM schedules WHERE workflow_id=?1 AND enabled=1)
+               AND NOT EXISTS (SELECT 1 FROM workflow_locks WHERE workflow_id=?1)",
+            params![
+                id,
+                workflow.name,
+                workflow.workspace.to_string_lossy(),
+                serde_json::to_string(&workflow)?
+            ],
+        )?;
+        if changed == 0 {
+            return Err("Disable the schedule and wait for any active run before editing.".into());
+        }
+        Ok(())
+    }
+
+    pub fn workflow_schedule(&self, id: i64) -> Result<Schedule> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT calendar,enabled FROM schedules WHERE workflow_id=?",
+                [id],
+                |row| {
+                    Ok(Schedule {
+                        calendar: row.get(0)?,
+                        enabled: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    pub fn workflow_last_run(&self, id: i64) -> Result<Option<LastRun>> {
+        let Ok(run) = self
+            .setting(&format!("workflow:last:{id}"), "")?
+            .parse::<i64>()
+        else {
+            return Ok(None);
+        };
+        let Some((state, detail)) = self
+            .0
+            .query_row("SELECT state,detail FROM runs WHERE id=?", [run], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let needs_review = self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM actions WHERE run_id=? AND state='uncertain')",
+            [run],
+            |row| row.get(0),
+        )?;
+        Ok(Some(LastRun {
+            state,
+            detail,
+            actions: self
+                .0
+                .prepare(
+                    "SELECT tool||' · '||state||char(10)||substr(output,1,8192)
+                 FROM actions WHERE run_id=? ORDER BY id LIMIT 32",
+                )?
+                .query_map([run], |row| row.get(0))?
+                .collect::<std::result::Result<_, _>>()?,
+            needs_review,
+        }))
+    }
+
     pub fn workflows(&self) -> Result<Vec<(i64, String)>> {
         Ok(self
             .0
@@ -124,41 +221,74 @@ impl Store {
     }
 }
 
+fn validated(workflow: &Workflow) -> Result<Workflow> {
+    workflow.order()?;
+    let workspace = workflow.workspace.canonicalize()?;
+    if !workspace.is_dir() || workspace == Path::new("/") {
+        return Err("Invalid workspace".into());
+    }
+    let mut workflow = workflow.clone();
+    workflow.workspace = workspace;
+    Ok(workflow)
+}
+
 pub async fn run(database: &Path, id: i64, events: Sender<Event>) -> Result<Reply> {
-    run_inner(database, id, events, None).await
+    run_inner(database, id, events, None, false).await
 }
 async fn run_inner(
     database: &Path,
     id: i64,
     events: Sender<Event>,
     tracked: Option<std::sync::Arc<std::sync::atomic::AtomicI64>>,
+    scheduled: bool,
 ) -> Result<Reply> {
     let store = Store::open(database)?;
     store.recover()?;
     let _lock = WorkflowLock::acquire(database, id)?;
+    if scheduled && !store.workflow_schedule(id)?.enabled {
+        return Ok(Reply {
+            content: "Schedule disabled.".into(),
+            input_tokens: 0,
+            output_tokens: 0,
+            metered: true,
+        });
+    }
     let (workflow, approved) = store.workflow(id)?;
     if !approved {
-        return Err("Workflow belum disetujui untuk eksekusi tanpa dialog".into());
+        return Err("This workflow has not been approved for unattended execution".into());
     }
     let key = format!("workflow:last:{id}");
-    if let Ok(last) = store.setting(&key, "")?.parse::<i64>() {
+    let last = store.setting(&key, "")?.parse::<i64>().ok();
+    if let Some(last) = last {
         let uncertain: u32 = store.0.query_row(
             "SELECT count(*) FROM actions WHERE run_id=? AND state IN ('started','uncertain')",
             [last],
             |r| r.get(0),
         )?;
-        let running: bool =
-            store
-                .0
-                .query_row("SELECT state='running' FROM runs WHERE id=?", [last], |r| {
-                    r.get(0)
-                })?;
+        let running: bool = store.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM runs WHERE id=? AND state='running')",
+            [last],
+            |row| row.get(0),
+        )?;
         if uncertain > 0 || running {
-            return Err("Workflow sebelumnya masih berjalan atau memiliki aksi tidak pasti; tinjau jurnal dahulu".into());
+            return Err("A previous workflow run is active or contains uncertain actions. Review the journal first.".into());
         }
     }
     let order = workflow.order()?;
-    let session = store.create_session()?;
+    let previous_session = if let Some(last) = last {
+        store
+            .0
+            .query_row("SELECT session_id FROM runs WHERE id=?", [last], |row| {
+                row.get(0)
+            })
+            .optional()?
+    } else {
+        None
+    };
+    let session = match previous_session {
+        Some(id) => id,
+        None => store.create_session()?,
+    };
     store.set_setting(
         &format!("workspace:{session}"),
         &workflow.workspace.to_string_lossy(),
@@ -183,17 +313,15 @@ async fn run_inner(
                 workflow.name, step.id
             )));
             let output = agent::perform(&mut context, &step.tool, false, true, &events).await?;
-            if output.starts_with("ALAT GAGAL:")
+            if output.starts_with("TOOL FAILED:")
                 || (output.starts_with("exit=") && !output.starts_with("exit=0\n"))
             {
-                return Err::<_, crate::Error>(
-                    format!("Langkah {} gagal: {output}", step.id).into(),
-                );
+                return Err::<_, crate::Error>(format!("Step {} failed: {output}", step.id).into());
             }
         }
         Ok(Reply {
             content: format!(
-                "Workflow {} selesai. {} tindakan tersimpan di jurnal.",
+                "Workflow {} completed. {} actions were recorded in the journal.",
                 workflow.name,
                 context.store.action_count(run)?
             ),
@@ -203,7 +331,7 @@ async fn run_inner(
         })
     })
     .await
-    .map_err(|_| -> crate::Error { "Workflow melewati 600 detik".into() })
+    .map_err(|_| -> crate::Error { "The workflow timed out after 600 seconds".into() })
     .and_then(|r| r);
     match &result {
         Ok(reply) => store.complete_run(run, reply)?,
@@ -227,7 +355,7 @@ impl WorkflowLock {
     fn acquire(database: &Path, id: i64) -> Result<Self> {
         let store = Store::open(database)?;
         let identity = crate::persistence::process_identity(std::process::id())
-            .ok_or("Identitas proses tidak tersedia")?;
+            .ok_or("Process identity unavailable")?;
         for _ in 0..2 {
             if store.0.execute(
                 "INSERT OR IGNORE INTO workflow_locks VALUES (?,?,?)",
@@ -246,14 +374,14 @@ impl WorkflowLock {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             if crate::persistence::process_identity(pid).as_ref() == Some(&old) {
-                return Err("Workflow yang sama sedang berjalan".into());
+                return Err("This workflow is already running".into());
             }
             store.0.execute(
                 "DELETE FROM workflow_locks WHERE workflow_id=? AND identity=?",
                 params![id, old],
             )?;
         }
-        Err("Tidak dapat mengunci workflow".into())
+        Err("Could not lock the workflow".into())
     }
 }
 impl Drop for WorkflowLock {
@@ -272,17 +400,17 @@ pub async fn run_cancel(
     mut cancel: tokio::sync::watch::Receiver<bool>,
 ) -> Result<Reply> {
     let tracked = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
-    tokio::select! {result=run_inner(database,id,events,Some(tracked.clone()))=>result,_=cancel.changed()=>{
+    tokio::select! {result=run_inner(database,id,events,Some(tracked.clone()),false)=>result,_=cancel.changed()=>{
         let store=Store::open(database)?;
         let run=tracked.load(std::sync::atomic::Ordering::SeqCst);
-        if run>0{store.0.execute("UPDATE actions SET state='uncertain' WHERE run_id=? AND state='started'",[run])?;store.fail_run(run,true,"Workflow dibatalkan; tinjau jurnal sebelum mengulang")?;}
-        Err("Workflow dibatalkan".into())
+        if run>0{store.0.execute("UPDATE actions SET state='uncertain' WHERE run_id=? AND state='started'",[run])?;store.fail_run(run,true,"Workflow cancelled. Review the journal before retrying.")?;}
+        Err("Workflow cancelled".into())
     }}
 }
 
 pub fn unit_name(database: &Path, id: i64) -> Result<String> {
     if id <= 0 {
-        return Err("ID workflow tidak valid".into());
+        return Err("Invalid workflow ID".into());
     }
     let hash = crate::persistence::digest(database.canonicalize()?.as_os_str().as_encoded_bytes());
     Ok(format!("qyroq-{}-workflow-{id}", &hash[..12]))
@@ -296,20 +424,32 @@ pub async fn schedule(
     executable: &Path,
 ) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let store = Store::open(database)?;
+    let database = database.canonicalize()?;
+    let store = Store::open(&database)?;
+    let previous = store.workflow_schedule(id)?;
+    if enabled && previous.enabled {
+        if calendar == previous.calendar {
+            return Ok(());
+        }
+        return Err("Disable the schedule before changing its calendar.".into());
+    }
     let (_, approved) = store.workflow(id)?;
     if !approved {
-        return Err("Setujui seluruh langkah workflow sebelum menjadwalkan".into());
+        return Err("Approve all workflow steps before scheduling".into());
     }
-    if calendar.is_empty() || calendar.len() > 128 || calendar.contains(['\n', '\r', '%', '\0']) {
-        return Err("Ekspresi OnCalendar tidak valid".into());
+    if enabled
+        && (calendar.is_empty()
+            || calendar.len() > 128
+            || calendar.contains(['\n', '\r', '%', '\0']))
+    {
+        return Err("Invalid OnCalendar expression".into());
     }
-    let name = unit_name(database, id)?;
+    let name = unit_name(&database, id)?;
     let home = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .ok_or("HOME tidak tersedia")?;
+        .ok_or("HOME is unavailable")?;
     let directory = home.join("systemd/user");
     std::fs::create_dir_all(&directory)?;
     if enabled {
@@ -320,12 +460,12 @@ pub async fn schedule(
             .status()
             .await?;
         if !status.success() {
-            return Err("OnCalendar ditolak systemd".into());
+            return Err("systemd rejected the OnCalendar expression".into());
         }
         let quote = |path: &Path| -> Result<String> {
-            let s = path.to_str().ok_or("Path bukan UTF-8")?;
+            let s = path.to_str().ok_or("The path must use UTF-8")?;
             if s.contains(['\n', '\r', '%', '\0']) {
-                return Err("Path unit tidak valid".into());
+                return Err("Invalid systemd unit path".into());
             }
             Ok(format!(
                 "\"{}\"",
@@ -335,7 +475,7 @@ pub async fn schedule(
         let data_home = database
             .parent()
             .and_then(Path::parent)
-            .ok_or("Database path tidak valid")?;
+            .ok_or("Invalid database path")?;
         if database.file_name().and_then(|n| n.to_str()) != Some("qyroq.db")
             || database
                 .parent()
@@ -343,11 +483,11 @@ pub async fn schedule(
                 .and_then(|n| n.to_str())
                 != Some("qyroq")
         {
-            return Err("Scheduler membutuhkan layout XDG qyroq/qyroq.db".into());
+            return Err("The scheduler requires the XDG qyroq/qyroq.db layout".into());
         }
         quote(data_home)?;
         let service = format!(
-            "[Unit]\nDescription=Qyroq workflow {id}\n[Service]\nType=oneshot\nExecStart={} --run-workflow {id}\nEnvironment=\"XDG_DATA_HOME={}\"\nNoNewPrivileges=yes\n",
+            "[Unit]\nDescription=Qyroq workflow {id}\n[Service]\nType=oneshot\nExecStart=:{} --run-scheduled-workflow {id}\nEnvironment=\"XDG_DATA_HOME={}\"\nNoNewPrivileges=yes\n",
             quote(executable)?,
             data_home
                 .to_string_lossy()
@@ -355,7 +495,7 @@ pub async fn schedule(
                 .replace('"', "\\\"")
         );
         let timer = format!(
-            "[Unit]\nDescription=Qyroq schedule {id}\n[Timer]\nOnCalendar={calendar}\nPersistent=true\nUnit={name}.service\n[Install]\nWantedBy=timers.target\n"
+            "[Unit]\nDescription=Qyroq schedule {id}\n[Timer]\nOnCalendar={calendar}\nAccuracySec=1s\nPersistent=true\nUnit={name}.service\n[Install]\nWantedBy=timers.target\n"
         );
         for (suffix, content) in [("service", service), ("timer", timer)] {
             use std::io::Write;
@@ -367,29 +507,63 @@ pub async fn schedule(
             file.sync_all()?;
         }
     }
-    for args in [
-        vec!["--user".to_string(), "daemon-reload".into()],
-        vec![
-            "--user".into(),
-            if enabled { "enable" } else { "disable" }.into(),
-            "--now".into(),
-            format!("{name}.timer"),
-        ],
-    ] {
-        if !tokio::process::Command::new("systemctl")
-            .args(args)
-            .status()
-            .await?
-            .success()
-        {
-            return Err("systemd gagal memperbarui jadwal".into());
-        }
+    let calendar = if enabled {
+        calendar
+    } else {
+        &previous.calendar
+    };
+    let save = |store: &Store, calendar: &str, enabled| -> Result<()> {
+        store.0.execute(
+            "INSERT INTO schedules VALUES (?,?,?) ON CONFLICT(workflow_id)
+             DO UPDATE SET calendar=excluded.calendar,enabled=excluded.enabled",
+            params![id, calendar, enabled],
+        )?;
+        Ok(())
+    };
+    save(&store, calendar, enabled)?;
+    let unit = format!("{name}.timer");
+    let result = async {
+        systemctl(&["daemon-reload"]).await?;
+        systemctl(&[if enabled { "enable" } else { "disable" }, "--now", &unit]).await
     }
-    store.0.execute("INSERT INTO schedules VALUES (?,?,?) ON CONFLICT(workflow_id) DO UPDATE SET calendar=excluded.calendar,enabled=excluded.enabled",params![id,calendar,enabled])?;
+    .await;
+    if let Err(error) = result {
+        if enabled {
+            save(&store, &previous.calendar, false)?;
+            let _ = systemctl(&["disable", "--now", &unit]).await;
+        }
+        return Err(error);
+    }
+
+    Ok(())
+}
+
+async fn systemctl(args: &[&str]) -> Result<()> {
+    let output = tokio::process::Command::new("systemctl")
+        .arg("--user")
+        .args(args)
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    if !output.status.success() {
+        return Err(format!(
+            "systemd: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
+    }
     Ok(())
 }
 
 pub fn headless(id: i64) -> Result<()> {
+    headless_inner(id, false)
+}
+
+pub fn headless_scheduled(id: i64) -> Result<()> {
+    headless_inner(id, true)
+}
+
+fn headless_inner(id: i64, scheduled: bool) -> Result<()> {
     let database = crate::store::data_path()?;
     let (sender, receiver) = std::sync::mpsc::channel();
     let reporter = std::thread::spawn(move || {
@@ -397,7 +571,7 @@ pub fn headless(id: i64) -> Result<()> {
             match event {
                 Event::Progress(text) | Event::Delta(text) => eprintln!("{text}"),
                 Event::Permission { response, .. } => {
-                    let _ = response.send(false);
+                    let _ = response.send(crate::agent::Approval::Deny);
                 }
                 Event::Finished(_) => {}
             }
@@ -406,7 +580,7 @@ pub fn headless(id: i64) -> Result<()> {
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(run(&database, id, sender));
+        .block_on(run_inner(&database, id, sender, None, scheduled));
     let _ = reporter.join();
     result.map(|reply| println!("{}", reply.content))
 }

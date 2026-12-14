@@ -1,7 +1,7 @@
 use iced::widget::svg::{self, Handle};
 use iced::{Color, Theme};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
     PanelLeft,
     PanelRight,
@@ -12,6 +12,9 @@ pub enum Icon {
     General,
     Appearance,
     Provider,
+    Mcp,
+    Lsp,
+    Automation,
     Attach,
     Eye,
     Chevron,
@@ -22,6 +25,16 @@ pub enum Icon {
     Copy,
 }
 pub fn view<'a>(icon: Icon) -> svg::Svg<'a, Theme> {
+    if icon == Icon::Settings {
+        static SETTINGS_ICON: std::sync::OnceLock<Handle> = std::sync::OnceLock::new();
+        return styled(
+            SETTINGS_ICON
+                .get_or_init(|| {
+                    Handle::from_memory(&include_bytes!("../../../assets/icons8-settings.svg")[..])
+                })
+                .clone(),
+        );
+    }
     let paths = match icon {
         Icon::PanelLeft => "<rect x='3' y='4' width='18' height='16' rx='2'/><path d='M9 4v16'/>",
         Icon::PanelRight => "<rect x='3' y='4' width='18' height='16' rx='2'/><path d='M15 4v16'/>",
@@ -29,9 +42,10 @@ pub fn view<'a>(icon: Icon) -> svg::Svg<'a, Theme> {
         Icon::Agents => {
             "<rect x='4' y='6' width='16' height='14' rx='3'/><path d='M12 3v3M8 11h.01M16 11h.01M8 16h8'/>"
         }
-        Icon::Settings => {
-            "<path d='m10 3-1 3-3 1-3 3v4l3 3 3 1 1 3h4l1-3 3-1 3-3v-4l-3-3-3-1-1-3z'/><circle cx='12' cy='12' r='3'/>"
-        }
+        Icon::Settings => unreachable!(),
+        Icon::Automation => "<circle cx='12' cy='12' r='9'/><path d='M12 7v5l3 2'/>",
+        Icon::Lsp => "<path d='m8 6-6 6 6 6m8-12 6 6-6 6m-2-13-4 14'/>",
+        Icon::Mcp => "<path d='M9 3v5m6-5v5m-8 0h10v3a5 5 0 0 1-10 0V8zm5 8v5'/>",
         Icon::Back => "<path d='m14 6-6 6 6 6'/>",
         Icon::General => {
             "<path d='M4 7h7m4 0h5M4 17h3m4 0h9'/><circle cx='13' cy='7' r='2'/><circle cx='9' cy='17' r='2'/>"
@@ -58,7 +72,10 @@ pub fn view<'a>(icon: Icon) -> svg::Svg<'a, Theme> {
     let source = format!(
         "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='#c9d1d9' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'>{paths}</svg>"
     );
-    svg::Svg::new(Handle::from_memory(source.into_bytes()))
+    styled(Handle::from_memory(source.into_bytes()))
+}
+fn styled<'a>(handle: Handle) -> svg::Svg<'a, Theme> {
+    svg::Svg::new(handle)
         .width(17)
         .height(17)
         .style(|theme: &Theme, _| svg::Style {

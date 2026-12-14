@@ -25,6 +25,7 @@ struct Rpc {
     lsp: bool,
     id: u64,
     ready: Option<bool>,
+    diagnostics: Option<(String, Option<Value>)>,
 }
 impl Rpc {
     fn launch(root: &Path, argv: &[String], writable: bool, lsp: bool) -> Result<Self> {
@@ -33,13 +34,13 @@ impl Rpc {
             .child
             .stdin
             .take()
-            .ok_or("stdin RPC tidak tersedia")?;
+            .ok_or("RPC standard input is unavailable")?;
         let output = BufReader::new(
             process
                 .child
                 .stdout
                 .take()
-                .ok_or("stdout RPC tidak tersedia")?,
+                .ok_or("RPC standard output is unavailable")?,
         );
         Ok(Self {
             _process: process,
@@ -48,12 +49,13 @@ impl Rpc {
             lsp,
             id: 0,
             ready: None,
+            diagnostics: None,
         })
     }
     async fn send(&mut self, value: Value) -> Result<()> {
         let body = serde_json::to_vec(&value)?;
         if body.len() > 1024 * 1024 {
-            return Err("Pesan RPC terlalu besar".into());
+            return Err("RPC message exceeds its size limit".into());
         }
         if self.lsp {
             self.input
@@ -74,7 +76,7 @@ impl Rpc {
             .read_until(b'\n', &mut bytes)
             .await?;
         if bytes.len() > limit || bytes.is_empty() {
-            return Err("RPC terputus atau melebihi batas pesan".into());
+            return Err("RPC disconnected or exceeded the message limit".into());
         }
         Ok(bytes)
     }
@@ -86,7 +88,7 @@ impl Rpc {
                 let line = self.line(8192).await?;
                 total += line.len();
                 if total > 8192 {
-                    return Err("Header LSP terlalu besar".into());
+                    return Err("LSP header exceeds its size limit".into());
                 }
                 if line == b"\r\n" || line == b"\n" {
                     break;
@@ -100,7 +102,7 @@ impl Rpc {
             }
             let length = length
                 .filter(|n| *n <= 1024 * 1024)
-                .ok_or("Content-Length LSP tidak valid")?;
+                .ok_or("Invalid LSP Content-Length")?;
             let mut bytes = vec![0; length];
             self.output.read_exact(&mut bytes).await?;
             bytes
@@ -110,6 +112,15 @@ impl Rpc {
         let value: Value = serde_json::from_slice(&bytes)?;
         if value.get("method").and_then(Value::as_str) == Some("experimental/serverStatus") {
             self.ready = value.pointer("/params/quiescent").and_then(Value::as_bool);
+        }
+        if value.get("method").and_then(Value::as_str) == Some("textDocument/publishDiagnostics")
+            && let Some((uri, diagnostics)) = &mut self.diagnostics
+            && value.pointer("/params/uri").and_then(Value::as_str) == Some(uri)
+        {
+            *diagnostics = value
+                .pointer("/params/diagnostics")
+                .cloned()
+                .filter(Value::is_array);
         }
         Ok(value)
     }
@@ -127,7 +138,7 @@ impl Rpc {
                 let value=self.receive().await?;
                 if value.get("id")==Some(&json!(id)) && value.get("method").is_none() {
                     if value.get("error").is_some(){return Err::<_,crate::Error>(format!("RPC {method}: {}",value["error"]).into());}
-                    return value.get("result").cloned().ok_or_else(||"RPC tanpa result".into());
+                    return value.get("result").cloned().ok_or_else(||"RPC response is missing its result".into());
                 }
                 if let Some(id)=value.get("id") {
                     if value.get("method").and_then(Value::as_str)==Some("workspace/configuration") {
@@ -136,7 +147,7 @@ impl Rpc {
                     } else {self.send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Client method unsupported"}})).await?;}
                 }
             }
-            Err("Terlalu banyak notifikasi RPC".into())
+            Err("Too many RPC notifications".into())
         }).await.map_err(|_|"RPC timeout")?
     }
     async fn wait_ready(&mut self) -> Result<()> {
@@ -162,16 +173,16 @@ impl Rpc {
                         .await?;
                 }
             }
-            Err("Batas notifikasi saat menunggu LSP".into())
+            Err("Reached the notification limit while waiting for LSP".into())
         })
         .await
-        .map_err(|_| "LSP belum selesai memuat workspace")?
+        .map_err(|_| "LSP has not finished loading the workspace")?
     }
 }
 
 pub async fn mcp(root: &Path, argv: &[String], call: Option<(&str, Value)>) -> Result<String> {
     if argv.is_empty() {
-        return Err("Konfigurasi perintah MCP belum diisi".into());
+        return Err("Configure the MCP server command".into());
     }
     let mut rpc = Rpc::launch(root, argv, call.is_some(), false)?;
     let init=rpc.request("initialize",json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"Qyroq","version":env!("CARGO_PKG_VERSION")}})).await?;
@@ -179,7 +190,7 @@ pub async fn mcp(root: &Path, argv: &[String], call: Option<(&str, Value)>) -> R
         init.get("protocolVersion").and_then(Value::as_str),
         Some("2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25")
     ) {
-        return Err("Versi protokol MCP tidak didukung".into());
+        return Err("Unsupported MCP protocol version".into());
     }
     rpc.notify("notifications/initialized", json!({})).await?;
     let result = if let Some((name, args)) = call {
@@ -189,21 +200,44 @@ pub async fn mcp(root: &Path, argv: &[String], call: Option<(&str, Value)>) -> R
         rpc.request("tools/list", json!({})).await?
     };
     if result.get("isError").and_then(Value::as_bool) == Some(true) {
-        return Err(format!("Alat MCP gagal: {result}").into());
+        return Err(format!("MCP tool failed: {result}").into());
     }
     Ok(serde_json::to_string(&result)?)
 }
 
+pub const LSP_TOOLS: &str = "lsp.symbols {query?}; lsp.hover {path,line,character}; lsp.definition {path,line,character}; lsp.completion {path,line,character}; lsp.diagnostics {path}. Use workspace-relative paths and zero-based UTF-16 line/character positions.";
+
 pub async fn lsp(root: &Path, argv: &[String], call: &Call) -> Result<String> {
     if argv.is_empty() {
-        return Err("Konfigurasi perintah LSP belum diisi".into());
+        return Err("Configure the LSP server command".into());
     }
     let uri = reqwest::Url::from_directory_path(root)
-        .map_err(|_| "URI workspace tidak valid")?
+        .map_err(|_| "Invalid workspace URI")?
         .to_string();
     let mut rpc = Rpc::launch(root, argv, false, true)?;
-    let initialized=rpc.request("initialize",json!({"processId":std::process::id(),"rootUri":uri,"workspaceFolders":[{"uri":uri,"name":"workspace"}],"capabilities":{"experimental":{"serverStatusNotification":true},"general":{"positionEncodings":["utf-16"]},"textDocument":{"hover":{"contentFormat":["plaintext"]}}}})).await?;
+    let initialized = rpc
+        .request(
+            "initialize",
+            json!({
+                "processId": std::process::id(),
+                "rootUri": uri,
+                "workspaceFolders": [{"uri":uri,"name":"workspace"}],
+                "capabilities": {
+                    "experimental": {"serverStatusNotification":true},
+                    "general": {"positionEncodings":["utf-16"]},
+                    "textDocument": {
+                        "hover":{"contentFormat":["plaintext"]},
+                        "completion":{"completionItem":{"snippetSupport":false}},
+                        "diagnostic":{}
+                    }
+                }
+            }),
+        )
+        .await?;
     rpc.notify("initialized", json!({})).await?;
+    if call.name == "lsp.info" {
+        return Ok(initialized.to_string());
+    }
     if initialized
         .pointer("/serverInfo/name")
         .and_then(Value::as_str)
@@ -214,42 +248,116 @@ pub async fn lsp(root: &Path, argv: &[String], call: &Call) -> Result<String> {
     let result = if call.name == "lsp.symbols" {
         rpc.request(
             "workspace/symbol",
-            json!({"query":call.arguments.get("query").and_then(Value::as_str).unwrap_or("")}),
+            json!({
+                "query":call.arguments.get("query").and_then(Value::as_str).unwrap_or("")
+            }),
         )
         .await?
     } else {
+        let method = match call.name.as_str() {
+            "lsp.hover" => "textDocument/hover",
+            "lsp.definition" => "textDocument/definition",
+            "lsp.completion" => "textDocument/completion",
+            "lsp.diagnostics" => "textDocument/diagnostic",
+            _ => return Err("Unknown LSP tool".into()),
+        };
         let path = call
             .arguments
             .get("path")
             .and_then(Value::as_str)
-            .ok_or("path tidak tersedia")?;
+            .ok_or("Missing path")?;
         let text = String::from_utf8(tools::read_file(root, path)?)?;
         let uri = reqwest::Url::from_file_path(root.join(path))
-            .map_err(|_| "URI berkas tidak valid")?
+            .map_err(|_| "Invalid file URI")?
             .to_string();
-        let language = if path.ends_with(".rs") {
-            "rust"
-        } else if path.ends_with(".py") {
-            "python"
-        } else {
-            "plaintext"
+        let language = match std::path::Path::new(path)
+            .extension()
+            .and_then(|ext| ext.to_str())
+        {
+            Some("rs") => "rust",
+            Some("py") => "python",
+            Some("js") => "javascript",
+            Some("ts") => "typescript",
+            Some("c" | "h") => "c",
+            Some("cpp" | "cc" | "hpp") => "cpp",
+            Some("go") => "go",
+            Some("json") => "json",
+            Some("toml") => "toml",
+            _ => "plaintext",
         };
+        if call.name == "lsp.diagnostics" {
+            rpc.diagnostics = Some((uri.clone(), None));
+        }
         rpc.notify(
             "textDocument/didOpen",
-            json!({"textDocument":{"uri":uri,"languageId":language,"version":1,"text":text}}),
+            json!({
+                "textDocument":{"uri":uri,"languageId":language,"version":1,"text":text}
+            }),
         )
         .await?;
-        rpc.request("textDocument/hover",json!({"textDocument":{"uri":uri},"position":{"line":call.arguments.get("line").and_then(Value::as_u64).unwrap_or(0),"character":call.arguments.get("character").and_then(Value::as_u64).unwrap_or(0)}})).await?
+        if call.name == "lsp.diagnostics" {
+            if initialized
+                .pointer("/capabilities/diagnosticProvider")
+                .is_some_and(Value::is_object)
+            {
+                let report = rpc
+                    .request(method, json!({"textDocument":{"uri":uri}}))
+                    .await?;
+                report
+                    .get("items")
+                    .cloned()
+                    .filter(Value::is_array)
+                    .ok_or("The server did not return a diagnostics list")?
+            } else {
+                tokio::time::timeout(Duration::from_secs(12), async {
+                    for _ in 0..256 {
+                        let message = rpc.receive().await?;
+                        if let Some((_, Some(diagnostics))) = &rpc.diagnostics {
+                            return Ok::<_, crate::Error>(diagnostics.clone());
+                        }
+                        if let Some(id) = message.get("id") {
+                            let result = message
+                                .pointer("/params/items")
+                                .and_then(Value::as_array)
+                                .map(|items| json!(vec![Value::Null; items.len()]))
+                                .unwrap_or(Value::Null);
+                            rpc.send(json!({"jsonrpc":"2.0","id":id,"result":result}))
+                                .await?;
+                        }
+                    }
+                    Err("The server did not send diagnostics for this file".into())
+                })
+                .await
+                .map_err(|_| -> crate::Error {
+                    "The server has not sent diagnostics for this file yet".into()
+                })??
+            }
+        } else {
+            rpc.request(method, json!({
+                "textDocument":{"uri":uri},
+                "position":{"line":call.arguments.get("line").and_then(Value::as_u64).unwrap_or(0),
+                            "character":call.arguments.get("character").and_then(Value::as_u64).unwrap_or(0)}
+            })).await?
+        }
     };
-    let _ = rpc.request("shutdown", Value::Null).await;
+    let _ =
+        tokio::time::timeout(Duration::from_secs(1), rpc.request("shutdown", Value::Null)).await;
     let _ = rpc.notify("exit", Value::Null).await;
     Ok(serde_json::to_string(&result)?)
 }
 
+mod signed_browser;
+pub use signed_browser::BrowserSession;
+
+enum BrowserProtocol {
+    Chrome { session: Option<String> },
+    Firefox { context: Option<String> },
+}
+
 pub struct Browser {
-    _process: Process,
-    _profile: Profile,
+    _temporary: Option<(Process, Profile)>,
     socket: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+    protocol: BrowserProtocol,
     id: u64,
 }
 struct Profile(PathBuf);
@@ -259,7 +367,7 @@ impl Drop for Profile {
     }
 }
 impl Browser {
-    pub async fn launch() -> Result<Self> {
+    pub async fn launch(desktop: bool) -> Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
         let directory = std::env::temp_dir().join(format!(
             "qyroq-browser-{}-{}",
@@ -272,17 +380,17 @@ impl Browser {
         let profile = Profile(directory.clone());
         let executable = [
             "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
             "/usr/local/bin/google-chrome",
             "/usr/bin/chromium",
             "/usr/bin/chromium-browser",
         ]
         .iter()
         .find(|p| Path::new(p).exists())
-        .ok_or("Pasang Chrome atau Chromium untuk browser automation")?;
+        .ok_or("Install Chrome or Chromium to use browser automation")?;
         let mut command = Command::new(executable);
         command
             .args([
-                "--headless=new",
                 "--remote-debugging-port=0",
                 "--remote-debugging-address=127.0.0.1",
                 "--no-first-run",
@@ -295,6 +403,35 @@ impl Browser {
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &directory);
+        let windowed = desktop
+            && (std::env::var_os("DISPLAY").is_some()
+                || std::env::var_os("WAYLAND_DISPLAY").is_some());
+        if windowed {
+            command.args([
+                "--start-minimized",
+                "--disable-background-timer-throttling",
+                "--disable-renderer-backgrounding",
+                "--disable-backgrounding-occluded-windows",
+                "--enable-features=CDPScreenshotNewSurface",
+            ]);
+            for key in [
+                "DISPLAY",
+                "XAUTHORITY",
+                "WAYLAND_DISPLAY",
+                "XDG_RUNTIME_DIR",
+            ] {
+                if let Some(value) = std::env::var_os(key) {
+                    command.env(key, value);
+                }
+            }
+            if std::env::var_os("DISPLAY").is_some() {
+                command.arg("--ozone-platform=x11");
+            } else {
+                command.arg("--ozone-platform=wayland");
+            }
+        } else {
+            command.arg("--headless=new");
+        }
         let process = sandbox::spawn(command)?;
         let port = tokio::time::timeout(Duration::from_secs(12), async {
             loop {
@@ -308,7 +445,7 @@ impl Browser {
             }
         })
         .await
-        .map_err(|_| "Chrome tidak siap; periksa dukungan sandbox browser")?;
+        .map_err(|_| "Chrome did not start. Check that the browser sandbox is available.")?;
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .no_proxy()
@@ -323,56 +460,173 @@ impl Browser {
             .as_array()
             .and_then(|a| a.iter().find(|p| p["type"] == "page"))
             .and_then(|p| p["webSocketDebuggerUrl"].as_str())
-            .ok_or("Target browser tidak tersedia")?;
+            .ok_or("No browser target is available")?;
+        let mut browser = Self::connect(ws, BrowserProtocol::Chrome { session: None }).await?;
+        browser._temporary = Some((process, profile));
+        if windowed {
+            let window = browser
+                .call("Browser.getWindowForTarget", json!({}))
+                .await?;
+            let id = window["windowId"]
+                .as_i64()
+                .ok_or("Chrome window ID missing")?;
+            browser
+                .call(
+                    "Browser.setWindowBounds",
+                    json!({"windowId":id,"bounds":{"windowState":"minimized"}}),
+                )
+                .await?;
+            tokio::time::timeout(Duration::from_secs(4), async {
+                loop {
+                    let bounds = browser
+                        .call("Browser.getWindowBounds", json!({"windowId":id}))
+                        .await?;
+                    if bounds["bounds"]["windowState"] == "minimized" {
+                        break Ok::<_, crate::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(75)).await;
+                }
+            })
+            .await
+            .map_err(|_| "The desktop could not minimize Qyroq’s Chrome window.")??;
+        }
+        Ok(browser)
+    }
+    async fn connect(ws: &str, protocol: BrowserProtocol) -> Result<Self> {
         let config = WebSocketConfig::default()
             .max_message_size(Some(2 * 1024 * 1024))
             .max_frame_size(Some(2 * 1024 * 1024));
-        let (socket, _) =
-            tokio_tungstenite::connect_async_with_config(ws, Some(config), false).await?;
+        let (socket, _) = tokio::time::timeout(
+            Duration::from_secs(8),
+            tokio_tungstenite::connect_async_with_config(ws, Some(config), false),
+        )
+        .await
+        .map_err(|_| "Browser connection timed out")??;
         Ok(Self {
-            _process: process,
-            _profile: profile,
+            _temporary: None,
             socket,
+            protocol,
             id: 0,
         })
     }
+
     async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         self.id += 1;
         let id = self.id;
+        let mut request = json!({"id":id,"method":method,"params":params});
+        if let BrowserProtocol::Chrome {
+            session: Some(session),
+        } = &self.protocol
+            && !method.starts_with("Target.")
+        {
+            request["sessionId"] = json!(session);
+        }
         self.socket
-            .send(Message::Text(
-                json!({"id":id,"method":method,"params":params})
-                    .to_string()
-                    .into(),
-            ))
+            .send(Message::Text(request.to_string().into()))
             .await?;
         tokio::time::timeout(Duration::from_secs(15), async {
             for _ in 0..512 {
-                let message = self.socket.next().await.ok_or("Browser terputus")??;
+                let message = self.socket.next().await.ok_or("Browser disconnected")??;
                 if let Message::Text(text) = message {
                     let value: Value = serde_json::from_str(&text)?;
                     if value.get("id") == Some(&json!(id)) {
                         if value.get("error").is_some() {
                             return Err::<_, crate::Error>(
-                                format!("CDP gagal: {}", value["error"]).into(),
+                                format!("Browser request {method} failed: {}", value["error"])
+                                    .into(),
                             );
                         }
                         return Ok(value["result"].clone());
                     }
                 }
             }
-            Err("Batas event browser tercapai".into())
+            Err("Browser event limit reached".into())
         })
         .await
-        .map_err(|_| "Browser timeout")?
+        .map_err(|_| format!("Browser timeout during {method}"))?
     }
+    fn is_signed_in(&self) -> bool {
+        self._temporary.is_none()
+    }
+
+    async fn evaluate(&mut self, expression: &str) -> Result<Value> {
+        match &self.protocol {
+            BrowserProtocol::Firefox { context } => {
+                let context = context.as_deref().ok_or("Firefox tab is unavailable")?;
+                let result = self
+                    .call(
+                        "script.evaluate",
+                        json!({
+                            "expression":expression,"target":{"context":context},
+                            "awaitPromise":false,"resultOwnership":"none"
+                        }),
+                    )
+                    .await?;
+                if result["type"] != "success" {
+                    return Err("The page action failed. Check the selector and page.".into());
+                }
+                Ok(result["result"]["value"].clone())
+            }
+            BrowserProtocol::Chrome { .. } => {
+                let result = self
+                    .call(
+                        "Runtime.evaluate",
+                        json!({
+                            "expression":expression,"returnByValue":true
+                        }),
+                    )
+                    .await?;
+                if result.get("exceptionDetails").is_some() {
+                    return Err("The page action failed. Check the selector and page.".into());
+                }
+                Ok(result["result"]["value"].clone())
+            }
+        }
+    }
+
+    async fn ensure_web_page(&mut self) -> Result<()> {
+        if self.is_signed_in()
+            && self
+                .evaluate("['http:', 'https:'].includes(location.protocol)")
+                .await?
+                != true
+        {
+            return Err("Navigate the signed-in tab to an HTTP(S) page first.".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn approval_target(&mut self, call: &Call) -> Result<Value> {
+        self.ensure_web_page().await?;
+        let selector = serde_json::to_string(
+            &matches!(call.name.as_str(), "browser.click" | "browser.type")
+                .then(|| call.arguments["selector"].as_str())
+                .flatten(),
+        )?;
+        let expression = format!(
+            concat!(
+                "(()=>{{const selector={};const e=selector===null?null:document.querySelector(selector);",
+                "if(selector!==null&&!e)throw new Error('Element not found');",
+                "return JSON.stringify({{origin:location.origin,page:document.title.slice(0,160),",
+                "element:e?(e.getAttribute('aria-label')||e.innerText||e.getAttribute('placeholder')||e.tagName).slice(0,160):null}});}})()"
+            ),
+            selector
+        );
+        let value = self.evaluate(&expression).await?;
+        Ok(serde_json::from_str(
+            value
+                .as_str()
+                .ok_or("No browser target is available for approval.")?,
+        )?)
+    }
+
     pub async fn execute(&mut self, call: &Call, root: &Path) -> Result<String> {
         let arg = |key: &str| {
             call.arguments
                 .get(key)
                 .and_then(Value::as_str)
                 .map(str::to_owned)
-                .ok_or_else(|| -> crate::Error { format!("Argumen {key} tidak tersedia").into() })
+                .ok_or_else(|| -> crate::Error { format!("Missing argument {key}").into() })
         };
         match call.name.as_str() {
             "browser.navigate" => {
@@ -381,82 +635,122 @@ impl Browser {
                     || !url.username().is_empty()
                     || url.password().is_some()
                 {
-                    return Err("Browser hanya menerima URL HTTP(S) tanpa kredensial".into());
+                    return Err("Use an HTTP(S) URL without credentials".into());
                 }
-                self.call("Page.enable", json!({})).await?;
-                let result = self
-                    .call("Page.navigate", json!({"url":url.as_str()}))
+                if let BrowserProtocol::Firefox { context } = &self.protocol {
+                    let context = context.as_deref().ok_or("Firefox tab is unavailable")?;
+                    self.call(
+                        "browsingContext.navigate",
+                        json!({
+                            "context":context,"url":url.as_str(),"wait":"complete"
+                        }),
+                    )
                     .await?;
-                if let Some(error) = result.get("errorText") {
-                    return Err(format!("Navigasi gagal: {error}").into());
-                }
-                for _ in 0..50 {
-                    let ready = self
-                        .call(
-                            "Runtime.evaluate",
-                            json!({"expression":"document.readyState","returnByValue":true}),
-                        )
+                } else {
+                    self.call("Page.enable", json!({})).await?;
+                    let result = self
+                        .call("Page.navigate", json!({"url":url.as_str()}))
                         .await?;
-                    if ready.pointer("/result/value").and_then(Value::as_str) == Some("complete") {
-                        break;
+                    if let Some(error) = result.get("errorText") {
+                        return Err(format!("Navigation failed: {error}").into());
                     }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    for _ in 0..50 {
+                        if self.evaluate("document.readyState").await? == "complete" {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
                 }
-                Ok(format!("Halaman dibuka: {url}"))
+                let page = self
+                    .evaluate("JSON.stringify({origin:location.origin,title:document.title.slice(0,160)})")
+                    .await?;
+                Ok(format!("Opened page: {page}"))
             }
             "browser.text" => {
-                let result=self.call("Runtime.evaluate",json!({"expression":"document.body.innerText.slice(0,32768)","returnByValue":true})).await?;
-                Ok(result
-                    .pointer("/result/value")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .into())
+                self.ensure_web_page().await?;
+                let selector = serde_json::to_string(&call.arguments["selector"].as_str())?;
+                let expression = format!(
+                    "(()=>{{const selector={selector};const root=selector===null?document.body:document.querySelector(selector);return root?.innerText?.slice(0,32768)||null;}})()"
+                );
+                for _ in 0..20 {
+                    if let Some(text) = self.evaluate(&expression).await?.as_str() {
+                        return Ok(text.into());
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                Err("No visible text appeared for the selected page or element.".into())
             }
             "browser.click" | "browser.type" => {
+                self.ensure_web_page().await?;
                 let selector = serde_json::to_string(&arg("selector")?)?;
                 let operation = if call.name == "browser.click" {
                     "e.click();".into()
                 } else {
-                    format!(
-                        "e.value={};e.dispatchEvent(new Event('input',{{bubbles:true}}));e.dispatchEvent(new Event('change',{{bubbles:true}}));",
-                        serde_json::to_string(&arg("text")?)?
-                    )
+                    let text = serde_json::to_string(&arg("text")?)?;
+                    let guard = concat!(
+                        "if(e.matches('input[type=password i], input[type=file i], [autocomplete*=password i], [autocomplete=one-time-code i]')) ",
+                        "throw new Error('This field requires manual input');",
+                    );
+                    if self.is_signed_in() {
+                        format!(
+                            "{guard}{}",
+                            format_args!(
+                                concat!(
+                                    "e.focus();",
+                                    "if(e.isContentEditable){{const selection=getSelection();selection.selectAllChildren(e);}}",
+                                    "else if(e instanceof HTMLInputElement || e instanceof HTMLTextAreaElement){{e.select();}}",
+                                    "else throw new Error('Select an editable field');",
+                                    "if(!document.execCommand('insertText',false,{}))throw new Error('Could not enter text');"
+                                ),
+                                text
+                            )
+                        )
+                    } else {
+                        format!(
+                            "{guard}e.value={text};e.dispatchEvent(new Event('input',{{bubbles:true}}));e.dispatchEvent(new Event('change',{{bubbles:true}}));",
+                        )
+                    }
                 };
-                let script = format!(
-                    "(()=>{{const e=document.querySelector({selector});if(!e)throw new Error('Elemen tidak ditemukan');{operation}return 'ok';}})()"
-                );
-                let result = self
-                    .call(
-                        "Runtime.evaluate",
-                        json!({"expression":script,"returnByValue":true}),
-                    )
-                    .await?;
-                if result.get("exceptionDetails").is_some() {
-                    return Err("Aksi DOM gagal; periksa selector".into());
-                }
-                Ok("Aksi browser selesai".into())
+                self.evaluate(&format!(
+                    "(()=>{{const e=document.querySelector({selector});if(!e)throw new Error('Element not found');{operation}return 'ok';}})()"
+                )).await?;
+                Ok("Browser action completed".into())
             }
             "browser.screenshot" => {
                 let path = arg("path")?;
-                let result = self
-                    .call("Page.captureScreenshot", json!({"format":"png"}))
-                    .await?;
+                self.ensure_web_page().await?;
+                let result = if let BrowserProtocol::Firefox { context } = &self.protocol {
+                    let context = context.as_deref().ok_or("Firefox tab is unavailable")?;
+                    self.call(
+                        "browsingContext.captureScreenshot",
+                        json!({
+                            "context":context,"format":{"type":"image/png"}
+                        }),
+                    )
+                    .await?
+                } else {
+                    self.call(
+                        "Page.captureScreenshot",
+                        json!({"format":"png","captureBeyondViewport":true}),
+                    )
+                    .await?
+                };
                 let data = result
                     .get("data")
                     .and_then(Value::as_str)
-                    .ok_or("Screenshot tidak tersedia")?;
+                    .ok_or("No screenshot is available")?;
                 use base64::Engine;
                 let bytes = base64::engine::general_purpose::STANDARD.decode(data)?;
                 if bytes.len() > 1024 * 1024 {
-                    return Err("Screenshot melampaui 1 MiB".into());
+                    return Err("Screenshot exceeds 1 MiB".into());
                 }
                 let mut file = tools::safe_new(root, &path)?;
                 use std::io::Write;
                 file.write_all(&bytes)?;
                 file.sync_all()?;
-                Ok(format!("Screenshot PNG disimpan: {path}"))
+                Ok(format!("PNG screenshot saved to {path}"))
             }
-            _ => Err("Aksi browser tidak didukung".into()),
+            _ => Err("Unsupported browser action".into()),
         }
     }
 }

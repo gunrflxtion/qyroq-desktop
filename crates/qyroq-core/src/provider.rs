@@ -1,4 +1,5 @@
 mod reasoning;
+pub mod vision;
 use crate::{Message, Result, SYSTEM_PROMPT};
 pub use reasoning::{Effort, effort_supported};
 use serde_json::{Value, json};
@@ -34,25 +35,25 @@ pub struct Reply {
 impl Config {
     pub fn validate(&self) -> Result<()> {
         if !(1..=32768).contains(&self.output_limit) {
-            return Err("Batas output harus 1–32768 token".into());
+            return Err("The output limit must be 1–32768 tokens".into());
         }
         if self.provider == Provider::Demo {
             return Ok(());
         }
         if self.model.trim().is_empty() {
-            return Err("Nama model belum diisi".into());
+            return Err("Enter a model name".into());
         }
-        let url = reqwest::Url::parse(&self.endpoint).map_err(|_| "Endpoint tidak valid")?;
+        let url = reqwest::Url::parse(&self.endpoint).map_err(|_| "Invalid endpoint")?;
         let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
         if url.scheme() != "https" && !(url.scheme() == "http" && local) {
-            return Err("Gunakan HTTPS; HTTP hanya diizinkan untuk loopback lokal".into());
+            return Err("Use HTTPS. HTTP is allowed only for local loopback addresses.".into());
         }
         if !url.username().is_empty()
             || url.password().is_some()
             || url.query().is_some()
             || url.fragment().is_some()
         {
-            return Err("Endpoint tidak boleh memuat kredensial, query, atau fragmen".into());
+            return Err("The endpoint cannot contain credentials, a query, or a fragment".into());
         }
         Ok(())
     }
@@ -87,7 +88,7 @@ pub async fn api_key(provider: Provider) -> Result<String> {
             return Ok(key);
         }
     }
-    Err("Kunci API tidak tersedia; simpan melalui Secret Service atau atur QYROQ_API_KEY".into())
+    Err("Save an API key in Secret Service or set QYROQ_API_KEY".into())
 }
 
 impl Provider {
@@ -105,7 +106,7 @@ impl Provider {
 pub async fn save_key(provider: Provider, key: String) -> Result<()> {
     use tokio::io::AsyncWriteExt;
     if key.trim().is_empty() || key.len() > 16384 {
-        return Err("Kunci tidak valid".into());
+        return Err("Invalid API key".into());
     }
     let mut child = tokio::process::Command::new("/usr/bin/secret-tool")
         .args([
@@ -121,15 +122,15 @@ pub async fn save_key(provider: Provider, key: String) -> Result<()> {
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|_| "Pasang libsecret-tools untuk menggunakan Secret Service")?;
+        .map_err(|_| "Install libsecret-tools to use Secret Service")?;
     child
         .stdin
         .take()
-        .ok_or("stdin tidak tersedia")?
+        .ok_or("Standard input is unavailable")?
         .write_all(key.as_bytes())
         .await?;
     if !child.wait().await?.success() {
-        return Err("Secret Service gagal menyimpan kunci".into());
+        return Err("Secret Service could not save the API key".into());
     }
     Ok(())
 }
@@ -139,7 +140,7 @@ pub async fn complete_with_system(
     messages: Vec<Message>,
     system: &str,
 ) -> Result<Reply> {
-    transport(config, messages, system, None, None).await
+    transport(config, messages, system, None, None, (0, &[])).await
 }
 
 pub async fn stream(
@@ -147,7 +148,15 @@ pub async fn stream(
     messages: Vec<Message>,
     events: std::sync::mpsc::Sender<crate::agent::Event>,
 ) -> Result<Reply> {
-    transport(config, messages, SYSTEM_PROMPT, Some(events), None).await
+    transport(
+        config,
+        messages,
+        SYSTEM_PROMPT,
+        Some(events),
+        None,
+        (0, &[]),
+    )
+    .await
 }
 
 pub async fn complete_with_effort(
@@ -156,7 +165,17 @@ pub async fn complete_with_effort(
     system: &str,
     effort: Option<Effort>,
 ) -> Result<Reply> {
-    transport(config, messages, system, None, effort).await
+    complete_with_images(config, messages, system, effort, (0, &[])).await
+}
+
+pub(crate) async fn complete_with_images(
+    config: Config,
+    messages: Vec<Message>,
+    system: &str,
+    effort: Option<Effort>,
+    images: (usize, &[vision::ImageInput]),
+) -> Result<Reply> {
+    transport(config, messages, system, None, effort, images).await
 }
 
 async fn transport(
@@ -165,11 +184,12 @@ async fn transport(
     system: &str,
     events: Option<std::sync::mpsc::Sender<crate::agent::Event>>,
     effort: Option<Effort>,
+    images: (usize, &[vision::ImageInput]),
 ) -> Result<Reply> {
     config.validate()?;
     if config.provider == Provider::Demo {
         return Ok(Reply {
-            content: "DEMO LOKAL · tanpa model AI\n\nTujuan telah dicatat dan checkpoint disimpan.\n\n1. Tetapkan hasil yang diharapkan.\n2. Tentukan ruang kerja dan izin yang diperlukan.\n3. Pilih Ollama atau API kompatibel OpenAI di Pengaturan untuk mendapatkan respons AI.\n\nMode Chat tidak mengeksekusi alat; pilih Agen/Tim setelah mengonfigurasi model. Rencana ini adalah contoh tetap, bukan hasil analisis AI.".into(),
+            content: "LOCAL DEMO · No AI model configured\n\nThe task goal and checkpoint were saved.\n\n1. Describe the desired outcome.\n2. Choose a workspace and access level.\n3. Configure Ollama or an OpenAI-compatible provider in Settings to receive AI responses.\n\nThis demo uses a fixed example.".into(),
             input_tokens: 0, output_tokens: 0, metered: false,
         });
     }
@@ -188,6 +208,7 @@ async fn transport(
     } else {
         json!({"model":config.model,"messages":context,"stream":false,"max_tokens":config.output_limit})
     };
+    vision::apply(config.provider, &mut payload, images.0, images.1)?;
     reasoning::apply(&config, effort, &mut payload);
     if events.is_some() && config.provider != Provider::Gemini {
         payload["stream"] = Value::Bool(true);
@@ -204,7 +225,7 @@ async fn transport(
     {
         payload
             .as_object_mut()
-            .ok_or("Payload tidak valid")?
+            .ok_or("Invalid request payload")?
             .remove("max_tokens");
         payload["max_completion_tokens"] = json!(config.output_limit);
     }
@@ -223,7 +244,7 @@ async fn transport(
     );
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(120))
+        .timeout(Duration::from_secs(300))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let url = if config.provider == Provider::Gemini {
@@ -232,7 +253,7 @@ async fn transport(
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         {
-            return Err("Nama model Gemini tidak valid".into());
+            return Err("Invalid Gemini model name".into());
         }
         format!(
             "{}/models/{}:{}",
@@ -247,7 +268,7 @@ async fn transport(
     } else {
         url
     };
-    let mut request = client.post(url).json(&payload);
+    let mut request = client.post(url);
     if config.provider == Provider::Anthropic {
         request = request
             .header("x-api-key", config_key(&config).await?)
@@ -257,16 +278,81 @@ async fn transport(
     } else if config.provider == Provider::OpenAi {
         request = request.bearer_auth(config_key(&config).await?);
     }
-    let mut response = request.send().await.map_err(
-        |_| "Tidak dapat menghubungi penyedia; periksa endpoint, jaringan, dan layanan model",
-    )?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "Penyedia mengembalikan HTTP {}; periksa model dan kredensial",
-            response.status().as_u16()
-        )
-        .into());
-    }
+    let mut retries = 0;
+    let mut response = loop {
+        let request = request
+            .try_clone()
+            .ok_or("Could not copy the provider request for retry")?;
+        let mut response = request.json(&payload).send().await.map_err(|err| {
+            if err.is_timeout() {
+                "The provider timed out. Try sending the request again."
+            } else {
+                "Could not reach the provider. Check the endpoint, network, and model service."
+            }
+        })?;
+        let status = response.status();
+        if status.is_success() {
+            break response;
+        }
+        if status.as_u16() == 429 {
+            let retry_after = response.headers().get(reqwest::header::RETRY_AFTER);
+            let seconds = match retry_after {
+                Some(value) => value
+                    .to_str()
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok()),
+                None => Some(2_u64 << retries),
+            };
+            if retries < 2
+                && let Some(seconds) = seconds.filter(|&seconds| seconds <= 60)
+            {
+                retries += 1;
+                if let Some(events) = &events {
+                    let _ = events.send(crate::agent::Event::Progress(format!(
+                        "Provider rate limit reached. Retrying in {seconds} seconds."
+                    )));
+                }
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                continue;
+            }
+            return Err("HTTP 429: The provider rate limit or quota was reached. Check your account quota and wait before retrying.".into());
+        }
+        if matches!(status.as_u16(), 400 | 422) && payload.get("reasoning_effort").is_some() {
+            let mut error = Vec::new();
+            while let Some(chunk) = response.chunk().await? {
+                if error.len() + chunk.len() > 8 * 1024 {
+                    break;
+                }
+                error.extend_from_slice(&chunk);
+            }
+            let detail = String::from_utf8_lossy(&error).to_ascii_lowercase();
+            if detail.contains("reasoning_effort")
+                && [
+                    "unsupported",
+                    "not supported",
+                    "unknown",
+                    "unrecognized",
+                    "invalid",
+                ]
+                .iter()
+                .any(|marker| detail.contains(marker))
+            {
+                payload
+                    .as_object_mut()
+                    .expect("OpenAI payload is an object")
+                    .remove("reasoning_effort");
+                continue;
+            }
+        }
+        let detail = match status.as_u16() {
+            401 | 403 => "check the API key and model permissions",
+            402 => "check your provider balance and billing",
+            404 => "check the endpoint and model name",
+            _ if status.is_server_error() => "the provider service is unavailable",
+            _ => "check the request parameters and model compatibility",
+        };
+        return Err(format!("The provider returned HTTP {}: {detail}", status.as_u16()).into());
+    };
     let content_type = response
         .headers()
         .get("content-type")
@@ -282,11 +368,11 @@ async fn transport(
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|_| "Gagal membaca respons penyedia")?
+        .map_err(|_| "Could not read the provider response")?
     {
         total += chunk.len();
         if total > 1024 * 1024 {
-            return Err("Respons melebihi batas 1 MiB".into());
+            return Err("The response exceeds the 1 MiB limit".into());
         }
         bytes.extend_from_slice(&chunk);
         if streaming {
@@ -330,10 +416,10 @@ async fn transport(
             state.event(&mut event_data, config.provider, events.as_ref())?;
         }
         if !state.done {
-            return Err("Stream berakhir sebelum penanda selesai; respons tidak disimpan sebagai hasil lengkap".into());
+            return Err("The stream ended early. The reply was not saved as complete.".into());
         }
         if state.content.trim().is_empty() {
-            return Err("Stream tidak mengembalikan teks".into());
+            return Err("The stream returned no text".into());
         }
         return Ok(Reply {
             content: state.content,
@@ -343,7 +429,7 @@ async fn transport(
         });
     }
     let value: Value =
-        serde_json::from_slice(&bytes).map_err(|_| "Respons penyedia bukan JSON yang valid")?;
+        serde_json::from_slice(&bytes).map_err(|_| "The provider did not return valid JSON")?;
     if config.provider == Provider::Anthropic || config.provider == Provider::Gemini {
         let (content, _input, _output) = if config.provider == Provider::Anthropic {
             (
@@ -379,7 +465,7 @@ async fn transport(
             )
         };
         if content.trim().is_empty() {
-            return Err("Penyedia tidak mengembalikan teks".into());
+            return Err("The provider returned no text".into());
         }
         let (input, output) = usage_counts(&value, config.provider);
         Ok(Reply {
@@ -426,7 +512,7 @@ impl StreamState {
         if value.get("error").is_some()
             || value.get("type").and_then(Value::as_str) == Some("error")
         {
-            return Err("Penyedia melaporkan error dalam stream".into());
+            return Err("The provider reported a streaming error".into());
         }
         self.done |= value.get("done").and_then(Value::as_bool) == Some(true)
             || value
@@ -573,19 +659,16 @@ fn parse_reply(value: &Value, ollama: bool) -> Result<Reply> {
     let content = match content {
         Some(content) => content,
         None => {
-            // Model reasoning (mis. SubQ savant) bisa menghabiskan seluruh
-            // batas output untuk reasoning sehingga content null dengan
-            // finish_reason=length. Itu bukan penyedia yang diam, tapi
-            // batas output yang terlalu kecil untuk tugasnya.
+            // A reasoning model can exhaust its output budget before emitting text.
             let length_cutoff = !ollama
                 && value
                     .pointer("/choices/0/finish_reason")
                     .and_then(Value::as_str)
                     == Some("length");
             return Err(if length_cutoff {
-                "Model kehabisan batas output (semua token dipakai reasoning); naikkan level ke Max atau minta hasil yang lebih pendek"
+                "The model used its output limit on reasoning. Select Max or request a shorter response."
             } else {
-                "Penyedia tidak mengembalikan teks"
+                "The provider returned no text"
             }
             .into());
         }
@@ -817,17 +900,14 @@ mod tests {
             false,
         )
         .unwrap_err();
-        assert!(
-            err.to_string().contains("kehabisan batas output"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("used its output limit"), "{err}");
         assert!(parse_reply(&json!({"error":"missing model"}), false).is_err());
     }
 
     #[test]
     fn parses_both_provider_schemas_and_missing_usage() {
         let reply = parse_reply(
-            &json!({"message":{"content":"lokal"},"eval_count":12,"prompt_eval_count":4}),
+            &json!({"message":{"content":"local"},"eval_count":12,"prompt_eval_count":4}),
             true,
         )
         .unwrap();

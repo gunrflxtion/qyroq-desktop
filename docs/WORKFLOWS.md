@@ -1,21 +1,21 @@
-# Phase 2 / runner legacy
+# Workflows, tools, and permissions
 
-Dokumen ini menjelaskan modul eksperimen versi sebelumnya. Menu workflow tidak
-ditampilkan dalam UI native v1.
+The Automation panel saves file and Git steps for a workspace. Review the
+steps before saving and enabling a schedule. A workflow can have up to 32
+steps. The engine checks that IDs are unique and dependencies exist without
+cycles. A failed tool or nonzero exit status stops the remaining steps. One
+instance of a workflow runs at a time. Review uncertain actions in the
+journal and choose **Mark reviewed** before retrying.
 
-# Workflow, alat dan izin
+The following JSON examples describe the core workflow format used by the
+internal runner. Its sandbox and grants apply to configured tools.
 
-Simpan dari panel Automation. Ganti path/model sesuai komputer Anda, tinjau seluruh
-langkah serta grant, lalu centang persetujuan. ID hasil simpan dipakai untuk Run dan
-jadwal. Mengedit JSON lalu menyimpan membuat workflow baru, tanpa diam-diam mengubah
-workflow yang sudah dijadwalkan.
-
-## Verifikasi deterministik
+## Deterministic verification
 
 ```json
 {
-  "name": "Periksa proyek Rust",
-  "workspace": "/path/proyek",
+  "name": "Check the Rust project",
+  "workspace": "/path/to/project",
   "steps": [
     {"id":"status","tool":{"name":"git.status","arguments":{}}},
     {"id":"test","after":["status"],"tool":{"name":"terminal.run","arguments":{"argv":["cargo","test","--offline"]}}}
@@ -23,24 +23,19 @@ workflow yang sudah dijadwalkan.
 }
 ```
 
-Dependensi harus ada, ID unik, tidak bersiklus, maksimum 32 langkah. Kegagalan exit
-code atau alat menghentikan langkah berikutnya. Workflow yang sama tidak berjalan
-bersamaan. Tinjau jurnal uncertain dan gunakan Konfirmasi tinjauan sebelum mencoba
-lagi; tombol itu tidak memulihkan berkas atau memastikan efek eksternal dibatalkan.
-
-## Agen dalam workflow
+## Agent step
 
 ```json
 {
-  "name": "Perbaiki fungsi terbatas",
-  "workspace": "/path/proyek",
+  "name": "Fix a Rust function",
+  "workspace": "/path/to/project",
   "steps": [{
     "id":"agent",
     "tool":{
       "name":"agent.run",
       "arguments":{
-        "goal":"Jalankan tes. Jika perlu perbaiki src/lib.rs, lalu uji kembali. Jangan mengubah berkas lain.",
-        "provider":{"provider":"ollama","endpoint":"http://127.0.0.1:11434","model":"MODEL_ANDA","output_limit":1024},
+        "goal":"Run the tests. Fix src/lib.rs if needed and run the tests again. Limit changes to that file.",
+        "provider":{"provider":"ollama","endpoint":"http://127.0.0.1:11434","model":"YOUR_MODEL","output_limit":1024},
         "options":{
           "max_steps":8,
           "max_tokens":32768,
@@ -54,39 +49,43 @@ lagi; tombol itu tidak memulihkan berkas atau memastikan efek eksternal dibatalk
 }
 ```
 
-Grant path berlaku untuk file.write/file.patch pada path itu saja. Grant command
-mencocokkan argv lengkap; tambahan argumen tidak ikut diizinkan. network:false
-secara default. Backend memaksa workspace agen mengikuti workflow; opsi model tidak
-bisa mengalihkannya. Aksi tidak cocok ditolak, bukan disetujui oleh model. Review
-hasil dan jurnal; status sukses agen adalah penilaian model atas hasil alat.
+Write grants apply to the listed `file.write` and `file.patch` paths.
+Command grants match the complete argv. Networking defaults to false. The
+runner uses the workflow's workspace and rejects actions outside the grants.
+Review the result and journal to verify the outcome reported by the model.
 
-Untuk cloud, ganti provider/endpoint/model, simpan kunci di Secret Service, serta isi
-budget_microusd, input_price_per_million, output_price_per_million memakai tarif
-terkonfirmasi. Timer tidak menyimpan kunci dalam unit. Keyring harus tersedia pada
-sesi pengguna. Anggaran per langkah agent.run; beberapa langkah mempunyai anggaran
-masing-masing yang perlu Anda tinjau sebagai total workflow.
+For a cloud model, select its provider, endpoint, and model. Save the API key
+in Secret Service and set `budget_microusd`, `input_price_per_million`, and
+`output_price_per_million` to confirmed rates. A scheduled run needs access
+to the user's keyring. Each `agent.run` step has its own budget.
 
-## Protokol dan alat
+## Tool reference
 
-- file.read: path relatif, start_line 0-based opsional, max_lines 1–200. file.search
-  mencari substring dan melaporkan nomor baris. file.patch mengganti tepat satu old
-  dengan new; gunakan untuk perubahan terbatas. Maksimum berkas teks 256 KiB.
-- run.journal: ringkasan ID/nama/status tindakan run saat ini; detail lengkap di GUI.
-- checkpoint.restore: action_id backup; scope workspace dan hash harus cocok.
-- terminal.run: argv array; network opsional. Toolchain stable tersedia, cache/secret
-  Cargo host tidak. Gunakan vendor dalam workspace atau jaringan yang disetujui.
-- mcp.list / mcp.call: konfigurasi options.mcp berisi program dan argumen, misalnya
-  server native/Python yang tersedia di sistem atau workspace. Tidak ada jaringan
-  atau env secret host. mcp.call memakai tool dan arguments.
-- lsp.symbols: query opsional. lsp.hover: path, line, character (0-based, UTF-16).
-  options.lsp default ["rust-analyzer"]. Server diinisialisasi dan dimatikan per operasi.
-- browser.navigate: url HTTP(S); browser.type: selector/text; browser.click: selector;
-  browser.text: teks halaman; browser.screenshot: path PNG baru dalam workspace.
-  Pakai beberapa langkah dalam workflow yang sama agar sesi browser tetap hidup.
-- memory.search/save/delete memakai scope workspace. Catatan maksimal 8192 byte,
-  1000 catatan per scope, hasil pencarian maksimal 10.
+- `file.read` takes a relative path, optional zero-based `start_line`, and
+  `max_lines` from 1 to 200. `file.search` reports matching line numbers.
+  `file.patch` replaces one exact match. Text files can be up to 256 KiB.
+- `run.journal` lists action IDs, tools, and states for the current run.
+- `checkpoint.restore` takes a backup `action_id`. The workspace and current
+  file hash must match.
+- `terminal.run` accepts an argv array and optional network access. Use
+  workspace-vendored dependencies or approved networking for sandboxed work.
+- `mcp.list` and `mcp.call` use the configured executable and arguments.
+  `mcp.call` takes a tool name and arguments. The sandbox omits host
+  credentials and networking.
+- `lsp.symbols` takes an optional query. `lsp.hover` takes path, line, and
+  character using zero-based UTF-16 positions. The default language server
+  is rust-analyzer. Each operation starts and stops the server.
+- `browser.navigate` takes an HTTP(S) URL. `browser.click` takes a selector.
+  `browser.type` takes a selector and text. `browser.text` returns page text.
+  `browser.screenshot` takes a new PNG path within the workspace. Steps in
+  the same workflow can reuse the browser session.
+- `memory.search`, `memory.save`, and `memory.delete` are scoped to the
+  workspace. Entries are limited to 8,192 bytes, with up to 1,000 per
+  workspace and 10 results per search.
 
-Pilih OnCalendar seperti *-*-* 08:00:00 lalu Aktifkan jadwal. Timer memakai nama
-bernamespace hash database, menjalankan executable desktop melalui entrypoint
-internal, dan tidak memerlukan jendela terbuka. Nonaktifkan jadwal dari panel yang
-sama. Tidak ada tugas otomatis yang dibuat tanpa persetujuan workflow/jadwal Anda.
+## Schedule
+
+Enter a systemd OnCalendar expression such as `*-*-* 08:00:00` and choose
+**Enable**. The user timer runs the package's internal workflow entry point
+while the user systemd manager is active. Choose **Disable** in Automation
+to stop future activations.

@@ -1,142 +1,200 @@
-# Qyroq Desktop 0.3.7 — native Rust GPU
+# Qyroq Desktop 0.3.20
 
-Aplikasi agent desktop Linux amd64. UI menggunakan Iced/wgpu, pembentukan teks
-cosmic-text, layout panel Taffy dan ikon SVG. Tidak ada GTK, WebView, Electron,
-HTML/CSS atau JavaScript untuk antarmuka.
+Qyroq is a native AI agent desktop application for Linux amd64. Its interface
+uses Rust, Iced, wgpu, cosmic-text shaping, Taffy layout, and SVG icons.
 
-## Jalankan
+## Run
 
 ```bash
 ./scripts/build.sh
 ./scripts/run.sh
 ```
 
-Settings hanya tiga halaman sesuai blueprint final:
+## Settings
 
-- **General**: Language, English untuk v1.
-- **Appearance**: System (default), Light, Dark; perubahan tema OS diikuti.
-- **Providers**: Provider, API Key, Base URL, Model, Test Connection, Save.
+- **General** displays the application language, English.
+- **Appearance** offers System, Light, Dark, and Window Transparency.
+- **Providers** saves multiple profiles, including profiles of the same type
+  with different endpoints. Choose a provider, enter its API key and Base URL,
+  select or type a model, then save. **Test Connection** lists models without
+  generating a reply. Qyroq supports OpenAI, Anthropic, Gemini,
+  OpenAI-compatible endpoints, and Ollama. Keys are stored per provider
+  and endpoint in Secret Service. `QYROQ_API_KEY` can override the stored key.
+  Older provider settings migrate automatically.
+- **MCP** connects a local stdio server. Enter the executable and its arguments
+  as a JSON array. **Test Connection** lists its tools. For example, use
+  `python3` with `["./mcp_server.py"]` in the workspace. The server runs in
+  Bubblewrap with networking disabled.
+- **LSP** connects a local stdio language server. For Rust, use `rust-analyzer`
+  with `[]`. Qyroq can request hover information, definitions, completions,
+  workspace symbols, and diagnostics when supported by the server.
+- **Automation** saves workflows with file and Git steps for one workspace.
+  Choose **Run now** to test, or enter a calendar such as `Mon..Fri 09:00` and
+  choose **Enable**. The user systemd timer can run with the window closed.
+  Calendars use the system time zone unless they specify another. Choose
+  **Refresh** to see the latest result and **Disable** before editing a scheduled
+  workflow.
+- **Plugins** registers named local MCP plugins. For example,
+  `[{"name":"notes","argv":["python3","./notes_mcp.py"],"enabled":true}]`.
+- **Cloud Sync** shares a GitHub token with Semi-Hybrid. Choose
+  **Connect GitHub**, enter a private `owner/repository` with Contents read and
+  write access, then choose **Sync now**. Use the same repository on the second
+  computer. Sync includes desktop preferences, chat text, and provider
+  profiles. API keys and tokens remain in local credential storage. The
+  snapshot limit is 750 KiB. **Pull & merge** combines compatible data and
+  stops if the same chat has diverged.
 
-Test Connection mengambil daftar model dari API; tidak mengirim prompt atau
-membeli token generasi. Model dapat diketik untuk provider yang membatasi listing.
-OpenAI, Anthropic, Gemini dan OpenAI-compatible didukung. Ollama tersedia sebagai
-provider, tanpa halaman pengelolaan model lokal tersendiri. Model tidak dibundel.
-Kunci API disimpan melalui Secret Service per provider dan endpoint; env
-QYROQ_API_KEY tetap didukung. Kunci tidak disimpan di SQLite.
+The Settings icon uses the supplied [Icons8 asset](https://icons8.com).
 
-## Ruang kerja
+## Signed-in browser
 
-Sidebar kiri hanya memuat New Chat, Agents, dan Settings. Rail dapat diringkas
-menjadi 52 px atau dibuka 220 px. Panel kanan 260 px dapat disembunyikan dan hanya memuat Review, Terminal, Open File.
-Tidak ada Recent, judul pembuka, pemilih Chat/Agent/Team, atau baris provider kedua.
+Open **Settings → Browser** to choose a signed-in browser for your next
+message. Qyroq opens a separate tab in that browser profile. The next run
+returns to the temporary browser unless you make another selection.
 
-Composer mempunyai satu toolbar: lampiran, pilihan akses, project, model, Send.
-Kontrol mengikuti referensi ringkas: Full Access 90x24 px, project dan model
-110x24 px, Send 44x24 px. Ruang kosong memisahkan project dari model.
-Pada jendela sempit lebarnya diperkecil bersama agar tetap satu baris.
-Folder dipilih melalui dialog native.
-Dropdown model terbuka ke atas; berisi model dari profil provider yang disimpan
-serta Reasoning Effort Low/High/Max di bagian bawah. Pilihan model ikut mengganti
-provider/endpoint yang sesuai. Settings tetap hanya General, Appearance, Providers.
-Session, profil, dan riwayat tetap tersimpan; sesi terakhir dibuka otomatis.
+- **Chrome 144 or later:** Open Chrome setup, enable remote debugging at
+  `chrome://inspect/#remote-debugging`, then select **Use Chrome for next
+  message**. Approve the request in Chrome.
+  [Chrome documentation](https://developer.chrome.com/docs/devtools/agents/get-started/configuration/)
+- **Firefox:** Close Firefox normally, then choose **Start Firefox with
+  debugging** to open its default profile. If Firefox already has a local
+  WebDriver BiDi port, enter that port and select **Use Firefox for next
+  message**. For a different profile, start Firefox with
+  `firefox --new-instance -P PROFILE --remote-debugging-port 9223`.
+  [Firefox documentation](https://developer.mozilla.org/en-US/docs/Web/WebDriver/How_to/Create_BiDi_connection)
 
-Pilihan akses: Full Access menjalankan alat langsung; Ask Before Edit meminta
-Allow Once/Deny sebelum perubahan, terminal, dan browser; Read Only hanya
-mengizinkan pembacaan berkas dan status/diff/log Git. Mode diterapkan pada
-executor, bukan hanya label. Default tetap Full Access. Hak administrator tidak
-ditambahkan. Stop membatalkan pekerjaan/proses terkelola.
+Sign in yourself in the browser. Qyroq uses the session through its tab and
+keeps credential storage in the browser. Browser text retrieved for a task
+is sent to the configured AI provider as tool output. Disable remote
+debugging in Chrome or close the debugging Firefox instance when finished.
 
-Providers memuat form dengan API key selebar field lain, Saved Providers,
-Add Provider, dan Edit. Beberapa profil dengan jenis yang sama dan endpoint
-berbeda dapat disimpan. Edit memperbarui profil terpilih; dropdown model memakai
-semua profil tersimpan. Kunci tetap disimpan di Secret Service per endpoint,
-bukan SQLite. Konfigurasi sebelumnya dimigrasikan otomatis.
+## Desktop tasks
 
-Review membuka Git diff. Terminal menjalankan perintah shell di workspace dan
-menampilkan output; saat ini berupa command runner, bukan terminal PTY interaktif.
-Open File memakai dialog native dan membuka teks UTF-8 hingga 256 KiB.
+Name the app and task in chat. The agent can discover installed launchers
+and control accessible windows through Linux AT-SPI. Telegram and Discord
+are recognized by name when installed. The agent can inspect the selected
+app, read visible text, activate controls, and enter text. A messaging client
+can submit an approved draft through an accessible Send button or Enter on
+the verified focused input. Apps that hide their interface from AT-SPI need
+accessibility support enabled before their controls can be used.
 
-Reasoning Effort diteruskan ke parameter API yang didukung: reasoning_effort pada
-OpenAI-compatible/SubQ, thinking/output_config pada Claude, thinkingConfig pada
-Gemini, dan think pada Ollama GPT-OSS. Model yang diketahui tidak mendukungnya
-menampilkan pilihan nonaktif. Max memakai tingkat tertinggi yang didukung model;
-beberapa API hanya menyediakan high. Batas output aplikasi 2048/4096/8192 token,
-langkah 4/12/32 dan timeout 120/600/1800 detik tetap berlaku untuk Low/High/Max.
+The desktop agent asks for **Allow Once** on each important action,
+including app access, browser actions, file writes, and terminal commands.
+Entering a draft and sending it are separate actions. Denying an action
+stops the task. Scheduled workflows still follow their saved grants and
+do not control the desktop.
 
-Referensi parameter: [OpenAI](https://developers.openai.com/api/docs/guides/reasoning),
-[Claude](https://platform.claude.com/docs/en/build-with-claude/effort),
-[Gemini](https://aistudio.google.com/docs/thinking),
-[SubQ](https://docs.subq.ai/endpoints/chat-completions-api/).
+If the signed-in browser cannot connect, an approved navigation can open
+in a temporary profile. Qyroq reports the switch, and the temporary
+profile has no account session.
 
-Alat v1: list/read/search/write/patch berkas, terminal argv, Git status/diff/log,
-dan browser Chrome/Chromium melalui CDP. Respons Markdown dan kode dirender native.
-Reasoning hanya muncul bila provider benar-benar mengirim blok `<think>`.
-View Diff dan Run Integration Tests muncul pada hasil dengan jurnal tindakan;
-tidak ada aksi maupun status persetujuan palsu. Perubahan Full Access sudah
-langsung diterapkan. Lampiran saat ini berupa UTF-8, maksimum 8 berkas, 16 KiB per
-berkas dan 32 KiB pesan total; unggahan gambar belum tersedia.
-Alat berkas dibatasi pada berkas biasa sampai 256 KiB. Output terminal/Git
-dibatasi 64 KiB; perintah terminal mempunyai timeout 30 detik.
+## Workspace
+
+The left rail contains New Agent, Agents, and Settings. It can collapse
+from 220 px to 52 px. The 260 px right inspector can be hidden and contains
+Review, Terminal, and Open File. Qyroq restores the last session automatically.
+
+The composer toolbar contains attachments, access, project, model, and Send.
+Full Access is 90×24 px, project and model are 110×24 px, and Send is 44×24 px.
+The controls shrink together on narrow windows. The model menu opens upward and
+combines saved provider profiles with Low, High, and Max reasoning effort.
+Choosing a model also selects its provider and endpoint.
+
+**Full Access** runs tools as the user and requests approval on important
+actions. **Ask Before Edit** also requests approval on changes, terminal
+commands, and browser actions. **Read Only** permits file
+reads and Git status, diff, or log. The executor enforces the selected mode.
+Full Access is the default. **Stop** cancels the managed task or process.
+
+**Review** shows Git status, unstaged and staged changes, and commit history.
+**Checkpoints & Recovery** records prior content for workspace changes made
+through the agent's file tools. Restore checks for subsequent edits. Shell
+changes and files outside the workspace are outside checkpoint coverage.
+
+**Terminal** opens an interactive Linux PTY using Alacritty emulation. The shell
+keeps running when you switch panels. Use `exit` to close it and **New shell**
+to start in the selected workspace. Select text with the mouse, then use the
+context menu or `Ctrl+Shift+C` and `Ctrl+Shift+V` to copy or paste.
+**Open File** uses a native dialog and opens UTF-8 text up to 256 KiB.
+
+Reasoning Effort uses `reasoning_effort` for OpenAI-compatible endpoints and
+SubQ, `thinking` and `output_config` for Claude, `thinkingConfig` for Gemini,
+and `think` for Ollama GPT-OSS. The controls are disabled for models known to
+lack support. Max selects the highest available level. Low, High, and Max use
+output limits of 2,048, 4,096, and 8,192 tokens, step limits of 4, 12, and 32, and
+timeouts of 120, 600, and 1,800 seconds respectively.
+[OpenAI](https://developers.openai.com/api/docs/guides/reasoning)
+[Claude](https://platform.claude.com/docs/en/build-with-claude/effort)
+[Gemini](https://aistudio.google.com/docs/thinking)
+[SubQ](https://docs.subq.ai/endpoints/chat-completions-api/)
+
+The agent can list, read, search, write, and patch files, run terminal commands,
+inspect Git, and control Chrome or Chromium through CDP. The desktop browser
+starts minimized in a temporary profile. Chat renders Markdown and code
+natively. Reasoning appears when the provider sends a `<think>` block.
+**View Diff** and **Run Integration Tests** appear with applicable action
+journals.
+
+The paperclip accepts UTF-8 text and PNG, JPEG, or WebP images. Use a
+vision-capable model for images. A message accepts up to eight attachments,
+including up to four images totaling 4 MiB. Text attachments are limited to
+16 KiB per file and 32 KiB across the message and its text attachments.
+History records image filenames. Image bytes are sent on the turn that
+attaches them.
+
+File tools handle regular files up to 256 KiB. Managed terminal and Git tools
+cap output at 64 KiB. Local terminal tool commands time out after 30 seconds.
+Long chats retain full history and send the latest context on each request.
+Provider rate and quota limits still apply.
 
 ## Hybrid
 
-Aktifkan Hybrid di composer dan pilih Codespaces atau Google Cloud Shell. Tugas
-medium dan high merutekan perintah terminal ke cloud. Codespaces menggunakan
-checkout repo yang dipilih. Alat berkas dan Git memakai workspace lokal, sehingga
-perubahan yang belum dikirim ke repo tidak otomatis tersedia di cloud.
+Enable Hybrid in the composer and choose GitHub Codespaces or Google Cloud
+Shell. Medium and high workload tasks route terminal commands to the cloud.
+Codespaces uses the selected repository checkout. File and Git tools use the
+local workspace. Unpushed local changes remain local.
 
-Codespaces menggunakan sesi GitHub CLI atau token di Secret Service dan kunci
-SSH khusus aplikasi. Koneksi dimulai ketika ada perintah cloud. Codespace baru
-memakai batas idle lima menit.
+Codespaces uses GitHub CLI credentials or a token in Secret Service, plus a
+dedicated SSH key. The connection starts with the first cloud command. Newly
+created Codespaces use a five-minute idle timeout.
 
-Google Cloud Shell membutuhkan OAuth client Desktop di menu Hybrid. Untuk
-merutekan tugas high ke Cloud Run, jalankan Qyroq dengan
-`QYROQ_CLOUD_RUN_JOB=projects/PROJECT/locations/REGION/jobs/JOB`.
-Job harus sudah ada, memakai satu kontainer dengan entrypoint yang meneruskan
-argumen sebagai argv, dan memiliki proyek yang dibutuhkan di image atau volume.
-Akun OAuth perlu izin `run.jobs.runWithOverrides`, membaca operasi Cloud Run,
-dan membaca Cloud Logging. Request membatasi eksekusi ke satu task dan 120
-detik. Tanpa konfigurasi job, perintah pendek high tetap melalui Cloud Shell.
+Google Cloud Shell requires a desktop OAuth client. To route high workloads to
+Cloud Run, set `QYROQ_CLOUD_RUN_JOB=projects/PROJECT/locations/REGION/jobs/JOB`.
+The existing job must run one container that forwards its arguments as argv
+and can access the project in its image or volume. The OAuth account needs
+`run.jobs.runWithOverrides` and access to Cloud Run operations and Cloud
+Logging. Qyroq requests one task with a 120-second timeout. Without a configured
+job, short high workload commands use Cloud Shell.
 
-Linux mencoba Vulkan dahulu dan beralih ke OpenGL bila inisialisasi grafis gagal.
-`WGPU_BACKEND` dapat diatur saat meluncurkan aplikasi.
+## Rendering and packaging
 
-## Glass dan kompositor
+Linux tries Vulkan first and falls back to OpenGL if graphics initialization
+fails. Set `WGPU_BACKEND` to select a backend explicitly. Native blur depends on
+the compositor. Qyroq requests blur through winit on Wayland and macOS, the KDE
+blur property on X11, and Mica or Acrylic on Windows. Linux is the tested
+target. The macOS and Windows hooks have yet to be validated.
 
-Jendela transparan meminta blur native lewat winit (Wayland/macOS), atom blur KDE
-pada X11, serta Mica/Acrylic pada Windows. Efek blur bergantung pada dukungan
-kompositor. Cinnamon/Xvfb tidak menjamin blur; aplikasi tidak menggantinya dengan
-gradien palsu. Linux adalah platform yang dibangun dan diuji di proyek ini;
-hook macOS/Windows belum diuji lintas target.
-
-## Build dan paket
-
-Rust >=1.92, driver Vulkan/OpenGL dan SQLite >=3.45. Tidak memerlukan SDK GTK untuk
-UI. SDK lokal lama tetap membantu penautan SQLite pada mesin pengembangan ini.
-Target paket: Ubuntu 24.04/Mint 22 amd64, glibc >=2.39.
+Build with Rust 1.92 or later, Vulkan or OpenGL drivers, and SQLite 3.45 or
+later. The Debian package targets Ubuntu 24.04 and Mint 22 amd64 with glibc 2.39
+or later. A local SDK can supply SQLite development files.
 
 ```bash
 source scripts/env.sh
 cargo check --locked --workspace
-cargo test --locked -p qyroq-core
-cargo test --locked -p qyroq-desktop
+cargo test --locked --workspace
 ./scripts/package-deb.sh
 python3 scripts/smoke-gui.py
 ./scripts/test-deb.sh
 ```
 
-Data tetap di $XDG_DATA_HOME/qyroq atau ~/.local/share/qyroq. Skema 3 dan riwayat
-versi GTK dipertahankan. Backup migrasi skema 1/2 dibuat sebelum perubahan.
-Arsip .deb dan SHA-256 ada di dist. Pengukuran GTK v0.2 tidak berlaku untuk
-renderer wgpu; hasil native baru dan batasnya dicatat di docs/VALIDATION.md.
+Data lives in `$XDG_DATA_HOME/qyroq` or `~/.local/share/qyroq`. Existing
+databases and history migrate forward, with backups before schema 1 or 2
+migrations. The package and SHA-256 checksum are in `dist`. Native renderer
+measurements are documented in [Validation](docs/VALIDATION.md).
 
-## Phase 2
+The internal `--run-workflow` entry point supports older data and timer units.
+Workflow runners use workspace boundaries and sandboxed tools. Desktop memory
+management and a public CLI are planned.
 
-MCP/LSP, workflow/scheduler, checkpoint/recovery dan pengelolaan memory tidak
-menjadi halaman UI v1. Modul core eksperimen dan pengujiannya tetap tersedia;
-entrypoint internal --run-workflow dipertahankan untuk kompatibilitas data/unit
-lama. Jalur legacy tersebut masih memakai aturan sandbox/grant lamanya, bukan
-mode eksekusi yang ditawarkan UI v1. CLI publik menyusul setelah desktop stabil.
-
-[Arsitektur](docs/ARCHITECTURE.md) · [Keamanan](docs/SECURITY.md) ·
-[Roadmap](docs/ROADMAP.md) · [Validasi](docs/VALIDATION.md)
+[Architecture](docs/ARCHITECTURE.md) · [Security](docs/SECURITY.md) ·
+[Roadmap](docs/ROADMAP.md) · [Workflows](docs/WORKFLOWS.md)

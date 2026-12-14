@@ -1,14 +1,4 @@
-//! Cloud Hybrid: routing tugas medium/high ke cloud gratisan, on-demand.
-//!
-//! Prinsip yang dipetakan 13 Des 2026:
-//! - Low jalan lokal. Medium dan high wajib hybrid, tiap runtime, bukan
-//!   server nyala terus.
-//! - Akses cloud wajib jalur langsung (API + SSH). gcloud CLI dicoret karena
-//!   berat (~500 MB). Console web dilarang karena lambat.
-//! - Cloud Shell hanya untuk perintah pendek yang ditunggu user (sesi
-//!   non-interaktif dimatikan Google setelah 40 menit, maks 12 jam, kuota
-//!   50 jam/minggu). Tugas panjang ke Cloud Run / Cloud Functions.
-//! - Kunci dan seed tidak pernah ikut terkirim ke cloud.
+//! Cloud Hybrid routes medium and high workloads to an on-demand remote backend.
 
 mod cloud_run;
 
@@ -23,7 +13,7 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, time::Duration};
 
-/// Level tugas menurut peta router.
+/// Workload classification used by the cloud router.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TaskLevel {
     Low,
@@ -41,7 +31,7 @@ impl std::fmt::Display for TaskLevel {
     }
 }
 
-/// Tujuan eksekusi menurut peta router.
+/// Target selected by the workload router.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Destination {
     Local,
@@ -50,7 +40,7 @@ pub enum Destination {
     Codespaces,
 }
 
-/// Status fitur Cloud Hybrid.
+/// Current Cloud Hybrid state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HybridState {
     Off,
@@ -109,7 +99,7 @@ impl HybridState {
     }
 }
 
-/// Tujuan eksekusi cloud yang dibawa ke dalam agent run.
+/// Remote execution target for an agent run.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HybridTarget {
     pub destination: Destination,
@@ -123,16 +113,17 @@ pub struct HybridTarget {
     pub codespace_repo: Option<String>,
 }
 
-/// Klasifikasi level tugas dari isi perintah, sesuai tabel router.
-///
-/// Sinyal yang dipakai: kata kunci jenis pekerjaan, jumlah dan ukuran
-/// lampiran, serta panjang perintah. AI agen yang memanggil ini; aturannya
-/// eksplisit supaya hasilnya bisa diuji dan tidak berubah diam-diam.
+/// Classify prompts using keywords, attachment sizes, and prompt length.
 pub fn classify(prompt: &str, attachment_count: usize, attachment_bytes: usize) -> TaskLevel {
     let lower = prompt.to_lowercase();
     let has = |needle: &str| lower.contains(needle);
     let high = [
         "audit",
+        "entire repo",
+        "whole repo",
+        "run all tests",
+        "full test suite",
+        "run a model",
         "seluruh repo",
         "semua file",
         "full test",
@@ -158,6 +149,11 @@ pub fn classify(prompt: &str, attachment_count: usize, attachment_bytes: usize) 
         "build",
         "test",
         "testing",
+        "analyze",
+        "analyse",
+        "analyze the code",
+        "check the code",
+        "fix a bug",
         "analisis",
         "analisa",
         "beberapa file",
@@ -179,7 +175,7 @@ pub fn classify(prompt: &str, attachment_count: usize, attachment_bytes: usize) 
     TaskLevel::Low
 }
 
-/// Keputusan router: level + status hybrid -> tujuan.
+/// Choose an execution target from the workload level and Hybrid state.
 pub fn route(level: TaskLevel, state: &HybridState) -> Destination {
     if !state.enabled() {
         return Destination::Local;
@@ -194,7 +190,7 @@ pub fn route(level: TaskLevel, state: &HybridState) -> Destination {
 }
 
 // ---------------------------------------------------------------------------
-// Cloud Shell API (REST resmi, tanpa gcloud CLI)
+// Cloud Shell REST API
 // ---------------------------------------------------------------------------
 
 const CLOUDSHELL_API: &str = "https://cloudshell.googleapis.com/v1/users/me/environments/default";
@@ -202,7 +198,7 @@ const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const SCOPES: &str = "https://www.googleapis.com/auth/cloud-platform openid email";
 
-/// Environment Cloud Shell seperti yang dikembalikan API.
+/// Cloud Shell environment returned by the API.
 #[derive(Debug, Deserialize)]
 pub struct Environment {
     #[serde(default, rename = "sshHost")]
@@ -224,15 +220,15 @@ pub async fn refresh_environment(client_id: String, target: &mut HybridTarget) -
     let environment = start_environment(&token, &public_key()?).await?;
     target.ssh_host = environment
         .ssh_host
-        .ok_or("Cloud Shell tidak mengembalikan alamat SSH")?;
+        .ok_or("Cloud Shell did not return an SSH host")?;
     target.ssh_user = environment
         .ssh_username
-        .ok_or("Cloud Shell tidak mengembalikan username SSH")?;
+        .ok_or("Cloud Shell did not return an SSH username")?;
     target.ssh_port = environment
         .ssh_port
         .and_then(|port| u16::try_from(port).ok())
         .filter(|port| *port != 0)
-        .ok_or("Port SSH Cloud Shell tidak valid")?;
+        .ok_or("Invalid Cloud Shell SSH port")?;
     target.key_path = ensure_ssh_key()?;
     Ok(())
 }
@@ -268,7 +264,7 @@ pub async fn start_environment(token: &str, public_key: &str) -> Result<Environm
         loop {
             if operation["done"].as_bool() == Some(true) {
                 if let Some(error) = operation.get("error") {
-                    return Err(format!("Cloud Shell gagal mulai: {error}").into());
+                    return Err(format!("Cloud Shell failed to start: {error}").into());
                 }
                 return Ok(serde_json::from_value(
                     operation["response"]["environment"].take(),
@@ -282,7 +278,7 @@ pub async fn start_environment(token: &str, public_key: &str) -> Result<Environm
                             .bytes()
                             .all(|b| b.is_ascii_alphanumeric() || b"/_-".contains(&b))
                 })
-                .ok_or("Cloud Shell tidak mengembalikan operasi yang valid")?;
+                .ok_or("Cloud Shell did not return a valid operation")?;
             tokio::time::sleep(Duration::from_secs(2)).await;
             let response = client
                 .get(format!("{API}/{name}"))
@@ -296,12 +292,10 @@ pub async fn start_environment(token: &str, public_key: &str) -> Result<Environm
 }
 
 // ---------------------------------------------------------------------------
-// OAuth loopback (pop-up login Google, tanpa CLI)
+// Google OAuth loopback callback
 // ---------------------------------------------------------------------------
 
-/// Kredensial OAuth aplikasi desktop. Client ID dan secret dibuat user sekali
-/// di Google Cloud Console (tipe Desktop) karena Qyroq tidak punya client
-/// OAuth sendiri. Secret disimpan di Secret Service, bukan di file biasa.
+/// Desktop OAuth credentials from Google Cloud Console.
 #[derive(Clone, Debug)]
 pub struct OAuthClient {
     pub client_id: String,
@@ -322,13 +316,12 @@ async fn exchange_token(form: &[(&str, String)]) -> Result<TokenResponse> {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         let short: String = body.chars().take(300).collect();
-        return Err(format!("Penukaran token Google gagal ({status}): {short}").into());
+        return Err(format!("Google token exchange failed ({status}): {short}").into());
     }
     Ok(response.json().await?)
 }
 
-/// Alur login: buka pop-up browser ke Google, tangkap kode lewat redirect
-/// loopback 127.0.0.1, tukar dengan access token + refresh token.
+/// Open Google sign-in and exchange the loopback callback for tokens.
 pub async fn login_flow(client: &OAuthClient) -> Result<(String, String)> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -359,7 +352,7 @@ pub async fn login_flow(client: &OAuthClient) -> Result<(String, String)> {
     std::process::Command::new("xdg-open")
         .arg(url.as_str())
         .spawn()
-        .map_err(|_| -> crate::Error { "Tidak bisa membuka browser untuk login Google".into() })?;
+        .map_err(|_| -> crate::Error { "Could not open the browser for Google sign-in".into() })?;
     let (mut stream, _) =
         tokio::time::timeout(Duration::from_secs(300), listener.accept()).await??;
     let mut buf = Vec::with_capacity(1024);
@@ -375,16 +368,16 @@ pub async fn login_flow(client: &OAuthClient) -> Result<(String, String)> {
         .split_whitespace()
         .nth(1)
         .filter(|path| path.starts_with("/?"))
-        .ok_or("Callback Google tidak valid")?;
+        .ok_or("Invalid Google sign-in callback")?;
     let callback = reqwest::Url::parse(&format!("{redirect}{target}"))?;
     let parameters: std::collections::HashMap<_, _> = callback.query_pairs().collect();
     if parameters.get("state").map(|v| v.as_ref()) != Some(state.as_str()) {
-        return Err("State login Google tidak cocok".into());
+        return Err("Google sign-in state did not match".into());
     }
     let code = parameters
         .get("code")
-        .ok_or("Login Google dibatalkan atau gagal")?;
-    let body = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html><body><h2>Login Google berhasil.</h2><p>Kembali ke Qyroq.</p></body></html>";
+        .ok_or("Google sign-in was cancelled or failed")?;
+    let body = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html><body><h2>Google sign-in complete.</h2><p>Return to Qyroq.</p></body></html>";
     let _ = stream.write_all(body.as_bytes()).await;
     let _ = stream.shutdown().await;
     let tokens = exchange_token(&[
@@ -398,11 +391,11 @@ pub async fn login_flow(client: &OAuthClient) -> Result<(String, String)> {
     .await?;
     let refresh = tokens
         .refresh_token
-        .ok_or_else(|| -> crate::Error { "Google tidak mengembalikan refresh token".into() })?;
+        .ok_or_else(|| -> crate::Error { "Google did not return a refresh token".into() })?;
     Ok((tokens.access_token, refresh))
 }
 
-/// Menukar refresh token dengan access token baru.
+/// Exchange a refresh token for a new access token.
 pub async fn refresh_access_token(client: &OAuthClient, refresh_token: &str) -> Result<String> {
     let tokens = exchange_token(&[
         ("grant_type", "refresh_token".to_string()),
@@ -414,7 +407,7 @@ pub async fn refresh_access_token(client: &OAuthClient, refresh_token: &str) -> 
     Ok(tokens.access_token)
 }
 
-/// Mengambil email akun Google dari access token (butuh scope openid email).
+/// Read the Google account email with an access token that has the openid and email scopes.
 pub async fn fetch_account_email(token: &str) -> Result<String> {
     let client = http_client()?;
     let response = client
@@ -428,11 +421,11 @@ pub async fn fetch_account_email(token: &str) -> Result<String> {
         .get("email")
         .and_then(|v| v.as_str())
         .map(str::to_owned)
-        .ok_or_else(|| -> crate::Error { "Tidak bisa membaca email akun Google".into() })
+        .ok_or_else(|| -> crate::Error { "Could not read the Google account email".into() })
 }
 
 // ---------------------------------------------------------------------------
-// Penyimpanan refresh token (Secret Service, pola yang sama dengan API key)
+// Refresh token storage in Secret Service.
 // ---------------------------------------------------------------------------
 
 const SECRET_LABEL: &str = "Qyroq Cloud Hybrid refresh token";
@@ -440,7 +433,7 @@ const SECRET_LABEL: &str = "Qyroq Cloud Hybrid refresh token";
 pub async fn store_refresh_token(token: &str) -> Result<()> {
     use tokio::io::AsyncWriteExt;
     if token.trim().is_empty() || token.len() > 16384 {
-        return Err("Refresh token tidak valid".into());
+        return Err("Invalid refresh token".into());
     }
     let mut child = tokio::process::Command::new("/usr/bin/secret-tool")
         .args([
@@ -456,18 +449,16 @@ pub async fn store_refresh_token(token: &str) -> Result<()> {
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|_| -> crate::Error {
-            "Pasang libsecret-tools untuk menggunakan Secret Service".into()
-        })?;
+        .map_err(|_| -> crate::Error { "Install libsecret-tools to use Secret Service".into() })?;
     child
         .stdin
         .take()
-        .ok_or_else(|| -> crate::Error { "stdin tidak tersedia".into() })?
+        .ok_or_else(|| -> crate::Error { "Standard input is unavailable".into() })?
         .write_all(token.as_bytes())
         .await?;
     let status = child.wait().await?;
     if !status.success() {
-        return Err("Gagal menyimpan refresh token ke Secret Service".into());
+        return Err("Could not save the refresh token in Secret Service".into());
     }
     Ok(())
 }
@@ -484,26 +475,22 @@ pub async fn load_refresh_token() -> Result<String> {
         .kill_on_drop(true)
         .output()
         .await
-        .map_err(|_| -> crate::Error {
-            "Pasang libsecret-tools untuk menggunakan Secret Service".into()
-        })?;
+        .map_err(|_| -> crate::Error { "Install libsecret-tools to use Secret Service".into() })?;
     if !output.status.success() {
-        return Err("Refresh token Google belum tersimpan; hubungkan Google dulu".into());
+        return Err("Connect Google to save a refresh token".into());
     }
     let token = String::from_utf8(output.stdout)?.trim().to_owned();
     if token.is_empty() {
-        return Err("Refresh token Google belum tersimpan; hubungkan Google dulu".into());
+        return Err("Connect Google to save a refresh token".into());
     }
     Ok(token)
 }
 
-/// Menyimpan OAuth client secret (dibuat user sekali di Google Cloud
-/// Console) ke Secret Service. Client ID bukan rahasia, disimpan di
-/// pengaturan biasa oleh aplikasi desktop.
+/// Store the OAuth client secret in Secret Service.
 pub async fn store_oauth_client_secret(secret: &str) -> Result<()> {
     use tokio::io::AsyncWriteExt;
     if secret.trim().is_empty() || secret.len() > 16384 {
-        return Err("OAuth client secret tidak valid".into());
+        return Err("Invalid OAuth client secret".into());
     }
     let mut child = tokio::process::Command::new("/usr/bin/secret-tool")
         .args([
@@ -519,18 +506,16 @@ pub async fn store_oauth_client_secret(secret: &str) -> Result<()> {
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|_| -> crate::Error {
-            "Pasang libsecret-tools untuk menggunakan Secret Service".into()
-        })?;
+        .map_err(|_| -> crate::Error { "Install libsecret-tools to use Secret Service".into() })?;
     child
         .stdin
         .take()
-        .ok_or_else(|| -> crate::Error { "stdin tidak tersedia".into() })?
+        .ok_or_else(|| -> crate::Error { "Standard input is unavailable".into() })?
         .write_all(secret.as_bytes())
         .await?;
     let status = child.wait().await?;
     if !status.success() {
-        return Err("Gagal menyimpan OAuth client secret ke Secret Service".into());
+        return Err("Could not save the OAuth client secret in Secret Service".into());
     }
     Ok(())
 }
@@ -547,26 +532,24 @@ pub async fn load_oauth_client_secret() -> Result<String> {
         .kill_on_drop(true)
         .output()
         .await
-        .map_err(|_| -> crate::Error {
-            "Pasang libsecret-tools untuk menggunakan Secret Service".into()
-        })?;
+        .map_err(|_| -> crate::Error { "Install libsecret-tools to use Secret Service".into() })?;
     if !output.status.success() {
-        return Err("OAuth client secret belum tersimpan".into());
+        return Err("No OAuth client secret saved".into());
     }
     let secret = String::from_utf8(output.stdout)?.trim().to_owned();
     if secret.is_empty() {
-        return Err("OAuth client secret belum tersimpan".into());
+        return Err("No OAuth client secret saved".into());
     }
     Ok(secret)
 }
 
 // ---------------------------------------------------------------------------
-// GitHub Codespaces (mesin cloud on-demand, 120 core-hours/bulan gratis)
+// GitHub Codespaces backend.
 // ---------------------------------------------------------------------------
 
-/// Mesin codespace termurah (2 core, 8 GB): paling hemat kuota gratis.
+/// Two-core, 8 GB Codespaces machine.
 pub const CODESPACES_MACHINE: &str = "basicLinux32gb";
-/// Repo default yang dipakai sebagai sumber kode codespace.
+/// Default repository used by Codespaces.
 pub const CODESPACES_DEFAULT_REPO: &str = "gunrflxtion/qyroq-desktop";
 
 async fn gh_output(args: &[&str], token: &Option<String>) -> Result<std::process::Output> {
@@ -579,34 +562,31 @@ async fn gh_output(args: &[&str], token: &Option<String>) -> Result<std::process
         .kill_on_drop(true)
         .output()
         .await
-        .map_err(|_| -> crate::Error {
-            "GitHub CLI (gh) belum terpasang. Pasang dari cli.github.com".into()
-        })
+        .map_err(|_| -> crate::Error { "Install GitHub CLI (gh) from cli.github.com".into() })
 }
 
 fn gh_stdout(output: std::process::Output, what: &str) -> Result<String> {
     if !output.status.success() {
         let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(format!("{what} gagal: {detail}").into());
+        return Err(format!("{what} failed: {detail}").into());
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-/// Login GitHub yang dipakai gh (dari `gh auth login` atau PAT).
+/// GitHub account authenticated through the CLI or a personal access token.
 pub async fn gh_login(token: &Option<String>) -> Result<String> {
     let output = gh_output(&["api", "user", "--jq", ".login"], token).await?;
-    gh_stdout(output, "Cek login GitHub")
+    gh_stdout(output, "GitHub sign-in check")
 }
 
-/// Memastikan repo bisa diakses gh.
+/// Check repository access through GitHub CLI.
 pub async fn repo_check(repo: &str, token: &Option<String>) -> Result<()> {
     let output = gh_output(&["repo", "view", repo], token).await?;
-    gh_stdout(output, "Cek repo")?;
+    gh_stdout(output, "Repository check")?;
     Ok(())
 }
 
-/// Nama codespace untuk repo ini bila sudah ada (Available dulu, Shutdown
-/// juga bisa karena `gh codespace ssh` menyalakannya lagi).
+/// Find a Codespace for this repository, preferring an available instance.
 pub async fn codespace_find(repo: &str, token: &Option<String>) -> Result<Option<String>> {
     let output = gh_output(
         &["codespace", "list", "--json", "name,repository,state"],
@@ -634,7 +614,7 @@ pub async fn codespace_find(repo: &str, token: &Option<String>) -> Result<Option
     Ok(stopped)
 }
 
-/// Membuat codespace baru untuk repo, lalu menunggu sampai Available.
+/// Create a Codespace and wait for it to become available.
 pub async fn codespace_create(repo: &str, token: &Option<String>) -> Result<String> {
     let output = gh_output(
         &[
@@ -650,20 +630,20 @@ pub async fn codespace_create(repo: &str, token: &Option<String>) -> Result<Stri
         token,
     )
     .await?;
-    gh_stdout(output, "Buat codespace")?;
+    gh_stdout(output, "Create Codespace")?;
     for _ in 0..20 {
         tokio::time::sleep(Duration::from_secs(15)).await;
         if let Some(name) = codespace_find(repo, token).await? {
             return Ok(name);
         }
     }
-    Err("Codespace masih dibuat setelah 5 menit; geser on lagi untuk memakai yang sudah ada".into())
+    Err(
+        "The Codespace is still starting after five minutes. Turn Hybrid back on to reconnect."
+            .into(),
+    )
 }
 
-/// Menjalankan perintah di codespace lewat `gh codespace ssh -- <perintah>`.
-/// (Perintah HARUS setelah `--`: flag `-c` di gh artinya --codespace/nama,
-/// bukan perintah; memakai `-c <perintah>` membuat gh mengira perintah itu
-/// nama codespace dan gagal 404.)
+/// Send the remote command after `--` so gh treats its flags as remote arguments.
 pub async fn codespace_run(
     codespace: &str,
     command: &str,
@@ -687,7 +667,7 @@ pub async fn codespace_run(
         gh.env("GH_TOKEN", token);
     }
     let output = crate::sandbox::capture(gh, 120).await?;
-    let mut reply = gh_stdout(output.clone(), "Perintah codespace")?;
+    let mut reply = gh_stdout(output.clone(), "Codespace command")?;
     if !output.stderr.is_empty() {
         if !reply.is_empty() {
             reply.push('\n');
@@ -697,18 +677,18 @@ pub async fn codespace_run(
     Ok(reply)
 }
 
-/// Mematikan codespace (tagihan core-hours berhenti, file tetap ada).
+/// Stop compute usage while preserving the Codespace files.
 pub async fn codespace_stop(codespace: &str, token: &Option<String>) -> Result<()> {
     let output = gh_output(&["codespace", "stop", "--codespace", codespace], token).await?;
-    gh_stdout(output, "Matikan codespace")?;
+    gh_stdout(output, "Stop Codespace")?;
     Ok(())
 }
 
-/// Menyimpan PAT GitHub untuk gh (Secret Service, tidak pernah ke file).
+/// Store the GitHub personal access token in Secret Service.
 pub async fn store_github_token(token: &str) -> Result<()> {
     use tokio::io::AsyncWriteExt;
     if token.trim().is_empty() || token.len() > 1024 {
-        return Err("Token GitHub tidak valid".into());
+        return Err("Invalid GitHub token".into());
     }
     let mut child = tokio::process::Command::new("/usr/bin/secret-tool")
         .args([
@@ -724,23 +704,21 @@ pub async fn store_github_token(token: &str) -> Result<()> {
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|_| -> crate::Error {
-            "Pasang libsecret-tools untuk menggunakan Secret Service".into()
-        })?;
+        .map_err(|_| -> crate::Error { "Install libsecret-tools to use Secret Service".into() })?;
     child
         .stdin
         .take()
-        .ok_or_else(|| -> crate::Error { "stdin tidak tersedia".into() })?
+        .ok_or_else(|| -> crate::Error { "Standard input is unavailable".into() })?
         .write_all(token.as_bytes())
         .await?;
     let status = child.wait().await?;
     if !status.success() {
-        return Err("Gagal menyimpan token GitHub".into());
+        return Err("Could not save the GitHub token".into());
     }
     Ok(())
 }
 
-/// Membaca PAT GitHub dari Secret Service (kosong bila belum tersimpan).
+/// Read the GitHub personal access token from Secret Service.
 pub async fn load_github_token() -> Result<String> {
     let output = tokio::process::Command::new("secret-tool")
         .args([
@@ -753,29 +731,27 @@ pub async fn load_github_token() -> Result<String> {
         .kill_on_drop(true)
         .output()
         .await
-        .map_err(|_| -> crate::Error {
-            "Pasang libsecret-tools untuk menggunakan Secret Service".into()
-        })?;
+        .map_err(|_| -> crate::Error { "Install libsecret-tools to use Secret Service".into() })?;
     if !output.status.success() {
-        return Err("Token GitHub belum tersimpan".into());
+        return Err("No GitHub token saved".into());
     }
     let token = String::from_utf8(output.stdout)?.trim().to_owned();
     if token.is_empty() {
-        return Err("Token GitHub belum tersimpan".into());
+        return Err("No GitHub token saved".into());
     }
     Ok(token)
 }
 
 // ---------------------------------------------------------------------------
-// Kunci SSH aplikasi + eksekusi jarak jauh
+// Application SSH keys and remote execution.
 // ---------------------------------------------------------------------------
 
-/// Direktori data hybrid (di bawah direktori data aplikasi).
+/// Cloud Hybrid subdirectory within the application data directory.
 pub fn data_dir() -> Result<PathBuf> {
     Ok(crate::store::data_path()?.with_file_name("hybrid"))
 }
 
-/// Memastikan kunci ed25519 aplikasi ada; buat bila belum ada (0600).
+/// Create the application SSH key with owner-only permissions if it is missing.
 pub fn ensure_ssh_key() -> Result<PathBuf> {
     let dir = data_dir()?;
     std::fs::create_dir_all(&dir)?;
@@ -788,7 +764,7 @@ pub fn ensure_ssh_key() -> Result<PathBuf> {
             .stderr(std::process::Stdio::null())
             .status()?;
         if !status.success() {
-            return Err("Gagal membuat kunci SSH (ssh-keygen tidak tersedia?)".into());
+            return Err("Could not create an SSH key. Check that ssh-keygen is available.".into());
         }
         #[cfg(unix)]
         {
@@ -799,7 +775,7 @@ pub fn ensure_ssh_key() -> Result<PathBuf> {
     Ok(private)
 }
 
-/// Membaca kunci publik aplikasi untuk didaftarkan ke Cloud Shell.
+/// Read the application public key for Cloud Shell registration.
 pub fn public_key() -> Result<String> {
     let private = ensure_ssh_key()?;
     let mut pub_path = private.clone().into_os_string();
@@ -808,13 +784,12 @@ pub fn public_key() -> Result<String> {
     Ok(key.trim().to_owned())
 }
 
-/// Mengutip satu argumen untuk shell jarak jauh.
+/// Quote one argument for the remote shell.
 pub fn shell_quote(arg: &str) -> String {
     format!("'{}'", arg.replace('\'', "'\\''"))
 }
 
-/// Menjalankan perintah lewat SSH langsung ke target cloud.
-/// Mengembalikan stdout+stderr yang dipotong ke 64 KiB.
+/// Run a command over SSH on the cloud target.
 pub async fn run_remote(
     target: &HybridTarget,
     argv: &[String],
@@ -824,7 +799,7 @@ pub async fn run_remote(
         || argv.len() > 64
         || argv.iter().any(|s| s.contains('\0') || s.len() > 16384)
     {
-        return Err("Argumen cloud tidak valid".into());
+        return Err("Invalid cloud command arguments".into());
     }
     let remote: Vec<String> = argv.iter().map(|a| shell_quote(a)).collect();
     let remote_command = remote.join(" ");
@@ -836,7 +811,7 @@ pub async fn run_remote(
                 let api_path = format!("user/codespaces/{codespace}");
                 let output =
                     gh_output(&["api", &api_path, "--jq", ".repository.full_name"], &token).await?;
-                gh_stdout(output, "Cari repo codespace")?
+                gh_stdout(output, "Look up the Codespace repository")?
             }
         };
         let selected;
@@ -853,7 +828,7 @@ pub async fn run_remote(
             .rsplit('/')
             .next()
             .filter(|s| !s.is_empty() && *s != "." && *s != "..")
-            .ok_or("Nama repo codespace tidak valid")?;
+            .ok_or("Invalid Codespace repository name")?;
         let workdir = shell_quote(&format!("/workspaces/{name}"));
         let remote_command = format!("cd {workdir} && {remote_command}");
         let text = tokio::time::timeout(
@@ -867,10 +842,7 @@ pub async fn run_remote(
     let mut command = tokio::process::Command::new("ssh");
     command.args([
         "-i",
-        target
-            .key_path
-            .to_str()
-            .ok_or("Jalur kunci SSH tidak valid")?,
+        target.key_path.to_str().ok_or("Invalid SSH key path")?,
         "-p",
         &target.ssh_port.to_string(),
         "-o",
@@ -893,7 +865,7 @@ pub async fn run_remote(
     }
     if !output.status.success() {
         let short: String = text.chars().take(500).collect();
-        return Err(format!("Perintah cloud gagal ({}): {}", output.status, short).into());
+        return Err(format!("Cloud command failed ({}): {}", output.status, short).into());
     }
     Ok(text.chars().take(64 * 1024).collect())
 }
@@ -905,18 +877,18 @@ mod tests {
     #[test]
     fn classifier_matches_router_table() {
         assert_eq!(classify("baca file main.rs", 0, 0), TaskLevel::Low);
-        assert_eq!(classify("edit 2 baris di config", 0, 0), TaskLevel::Low);
-        assert_eq!(classify("build proyek ini", 0, 0), TaskLevel::Medium);
-        assert_eq!(classify("test satu file saja", 0, 0), TaskLevel::Medium);
+        assert_eq!(classify("edit two lines in the config", 0, 0), TaskLevel::Low);
+        assert_eq!(classify("build this project", 0, 0), TaskLevel::Medium);
+        assert_eq!(classify("test one file", 0, 0), TaskLevel::Medium);
         assert_eq!(
-            classify("analisis beberapa file di modul ini", 0, 0),
+            classify("analyze the files in this module", 0, 0),
             TaskLevel::Medium
         );
-        assert_eq!(classify("audit seluruh repo ini", 0, 0), TaskLevel::High);
-        assert_eq!(classify("jalankan cargo test", 0, 0), TaskLevel::High);
-        assert_eq!(classify("apa saja", 4, 0), TaskLevel::High);
-        assert_eq!(classify("cek", 1, 0), TaskLevel::Medium);
-        assert_eq!(classify("tulis ringkasan", 0, 40_000), TaskLevel::High);
+        assert_eq!(classify("audit the entire repository", 0, 0), TaskLevel::High);
+        assert_eq!(classify("run cargo test", 0, 0), TaskLevel::High);
+        assert_eq!(classify("any task", 4, 0), TaskLevel::High);
+        assert_eq!(classify("check", 1, 0), TaskLevel::Medium);
+        assert_eq!(classify("write a summary", 0, 40_000), TaskLevel::High);
     }
 
     #[test]

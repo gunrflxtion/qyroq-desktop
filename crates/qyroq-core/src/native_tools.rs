@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const CATALOG: &str = "file.list {path?}; file.read {path,start_line?:0,max_lines?:200}; file.search {path,query}; file.write {path,content}; file.patch {path,old,new}; terminal.run {argv:[program,args]}; git.status {}; git.diff {}; git.log {}; browser.navigate {url}; browser.click {selector}; browser.type {selector,text}; browser.text {}; browser.screenshot {path}";
+pub const CATALOG: &str = "file.list {path?}; file.read {path,start_line?:0,max_lines?:200}; file.search {path,query}; file.write {path,content}; file.patch {path,old,new}; terminal.run {argv:[program,args]}; git.status {}; git.diff {}; git.log {}; browser.navigate {url}; browser.click {selector}; browser.type {selector,text}; browser.text {selector?}; browser.screenshot {path}";
 
 fn value<'a>(call: &'a Call, key: &str) -> Result<&'a str> {
     call.arguments
@@ -160,6 +160,14 @@ async fn run(workspace: &Path, call: &Call) -> Result<String> {
                 return Err("Invalid command arguments".into());
             }
             let mut command = tokio::process::Command::new(&argv[0]);
+            if call.name.starts_with("git.") {
+                command.args([
+                    "--no-pager",
+                    "--no-optional-locks",
+                    "-c",
+                    "core.fsmonitor=false",
+                ]);
+            }
             command
                 .args(&argv[1..])
                 .current_dir(workspace)

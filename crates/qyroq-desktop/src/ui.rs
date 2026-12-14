@@ -1,5 +1,11 @@
+mod automation;
+mod browser;
+mod cloud;
 mod dialogs;
+mod extensions;
 mod profiles;
+mod servers;
+mod terminal;
 mod tools;
 mod update;
 mod view;
@@ -33,6 +39,12 @@ pub enum Route {
     General,
     Appearance,
     Providers,
+    Mcp,
+    Lsp,
+    Automation,
+    Plugins,
+    CloudSync,
+    Browser,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Service {
@@ -124,9 +136,18 @@ pub enum TextTarget {
     Terminal,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderField {
+    Service,
+    Key,
+    Endpoint,
+    Model,
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     Route(Route),
+    Browser(browser::Action),
     Left,
     Right,
     NewAgent,
@@ -136,6 +157,11 @@ pub enum Message {
     RenameAgent(i64),
     AgentMenu(Option<i64>),
     BubbleMenu(Option<usize>),
+    ContextAt(Box<Message>, iced::Point),
+    FieldMenu(Option<ProviderField>),
+    FieldCopy(ProviderField),
+    FieldPaste(ProviderField),
+    FieldPasted(ProviderField, u64, Option<String>),
     RenameText(String),
     RenameCommit,
     RenameCancel,
@@ -148,6 +174,7 @@ pub enum Message {
     TextPasted(TextTarget, Option<String>),
     Send,
     CopyBubble(usize),
+    CopyBubbleSelection(usize),
     BubbleEdit(usize, text_editor::Action),
     Stop,
     Tick,
@@ -165,15 +192,15 @@ pub enum Message {
     HybridClientSecret(String),
     HybridConnect,
     HybridSetup(Result<HybridState, String>),
-    Permission(bool),
+    Permission(i64, qyroq_core::agent::Approval),
+    ResetApprovals,
     EditProvider(u64),
     DeleteProvider(u64),
     RemoveEndpoint(usize),
     EndpointAt(usize, String),
     Terminal,
-    TerminalEdit(text_editor::Action),
-    RunCommand,
-    CommandResult(Result<String, String>),
+    TerminalWake,
+    TerminalPaste(u64, Option<String>),
     OpenFile,
     OpenedFile(u64, Result<Option<(PathBuf, String)>, String>),
     ChooseModel(ModelChoice),
@@ -186,6 +213,11 @@ pub enum Message {
     Models(u64, Result<Vec<String>, String>),
     Saved(Result<(), String>),
     Theme(ThemeMode),
+    Transparency(u8),
+    Server(servers::Server, servers::Action),
+    Automation(automation::Action),
+    Plugin(extensions::Action),
+    Cloud(cloud::Action),
     OsTheme(bool),
     PickProject,
     PickedProject(Option<PathBuf>),
@@ -204,15 +236,28 @@ pub enum Message {
     Close,
     Link(String),
     Diff,
+    GitReview(tools::GitView),
     DiffResult(u64, Result<String, String>),
+    Checkpoints,
+    SelectCheckpoint(Option<i64>),
+    RestoreCheckpoint(i64),
+    CheckpointRestored(Result<String, String>),
     Dismiss,
     Tests,
 }
 enum WorkspacePanel {
     Chat,
-    Review { request: u64, text: String },
+    Review {
+        request: u64,
+        text: String,
+        view: tools::GitView,
+    },
+    Checkpoints,
     Terminal,
-    File { title: String, text: String },
+    File {
+        title: String,
+        text: String,
+    },
 }
 
 struct Bubble {
@@ -252,16 +297,32 @@ pub struct App {
     hovered_agent: Option<i64>,
     agent_menu: Option<i64>,
     bubble_menu: Option<usize>,
+    context_point: iced::Point,
+    field_menu: Option<ProviderField>,
+    field_paste_id: u64,
     agent_click_at: Option<(i64, std::time::Instant)>,
     agent_click_count: u8,
     bubbles: Vec<Bubble>,
     editor: text_editor::Content,
     editor_menu: bool,
     route: Route,
+    browser_session: qyroq_core::integrations::BrowserSession,
+    browser_port: String,
+    browser_status: String,
     left: bool,
     right: bool,
     width: f32,
     theme_mode: ThemeMode,
+    mcp: servers::Settings,
+    lsp: servers::Settings,
+    automation: automation::Settings,
+    plugin_editor: text_editor::Content,
+    plugin_status: String,
+    sync_repo: String,
+    sync_token: String,
+    syncing: bool,
+    sync_status: String,
+    window_transparency: Option<u8>,
     system_dark: bool,
     service: Service,
     model: String,
@@ -282,15 +343,19 @@ pub struct App {
     hybrid_github_token: String,
     hybrid_client_id: String,
     hybrid_client_secret: String,
-    permission: Option<(String, tokio::sync::oneshot::Sender<bool>)>,
+    permission: Option<PendingApproval>,
     profiles: Vec<profiles::ProviderProfile>,
     profile_id: Option<u64>,
     provider_dialog: bool,
     workspace_panel: WorkspacePanel,
+    checkpoints: Vec<qyroq_core::checkpoints::Checkpoint>,
+    selected_checkpoint: Option<i64>,
+    restoring_checkpoint: bool,
+    checkpoint_status: String,
     panel_request: u64,
-    terminal_editor: text_editor::Content,
+    terminal: Option<terminal::Session>,
+    terminal_error: String,
     terminal_menu: bool,
-    terminal_busy: bool,
     level: Level,
     workspace: PathBuf,
     attachments: Vec<PathBuf>,
@@ -311,6 +376,15 @@ pub struct App {
     started: Instant,
     painted: bool,
     backdrop: String,
+}
+
+struct PendingApproval {
+    id: i64,
+    title: String,
+    scope: Option<String>,
+    details: String,
+    rememberable: bool,
+    response: tokio::sync::oneshot::Sender<qyroq_core::agent::Approval>,
 }
 impl App {
     fn new(store: Store, database: PathBuf, started: Instant) -> qyroq_core::Result<Self> {
@@ -378,8 +452,20 @@ impl App {
         let hybrid_repo = store
             .setting("hybrid:repo", qyroq_core::hybrid::CODESPACES_DEFAULT_REPO)
             .unwrap_or_else(|_| qyroq_core::hybrid::CODESPACES_DEFAULT_REPO.into());
-        let mut terminal_editor = text_editor::Content::with_text("$ ");
-        terminal_editor.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        let window_transparency = store
+            .setting("ui:window_transparency", "")?
+            .parse::<u8>()
+            .ok()
+            .filter(|&value| value <= 100);
+        let server_settings = |server: servers::Server| -> qyroq_core::Result<_> {
+            Ok(servers::Settings::from_saved(
+                serde_json::from_str(&store.setting(server.key(), "{}")?).unwrap_or_default(),
+            ))
+        };
+        let mcp = server_settings(servers::Server::Mcp)?;
+        let lsp = server_settings(servers::Server::Lsp)?;
+        let plugin_editor = text_editor::Content::with_text(&store.setting("plugins:local", "[]")?);
+        let sync_repo = store.setting("sync:repo", "")?;
         let mut app = Self {
             store,
             database,
@@ -390,16 +476,32 @@ impl App {
             hovered_agent: None,
             agent_menu: None,
             bubble_menu: None,
+            context_point: iced::Point::ORIGIN,
+            field_menu: None,
+            field_paste_id: 0,
             agent_click_at: None,
             agent_click_count: 0,
             bubbles,
             editor: text_editor::Content::new(),
             editor_menu: false,
             route: Route::Chat,
+            browser_session: Default::default(),
+            browser_port: "9223".into(),
+            browser_status: String::new(),
             left,
             right,
             width: 1280.,
             theme_mode,
+            mcp,
+            lsp,
+            automation: automation::Settings::default(),
+            plugin_editor,
+            plugin_status: String::new(),
+            sync_repo,
+            sync_token: String::new(),
+            syncing: false,
+            sync_status: String::new(),
+            window_transparency,
             system_dark: true,
             service,
             model: model.clone(),
@@ -425,10 +527,14 @@ impl App {
             profile_id: None,
             provider_dialog: false,
             workspace_panel: WorkspacePanel::Chat,
+            checkpoints: vec![],
+            selected_checkpoint: None,
+            restoring_checkpoint: false,
+            checkpoint_status: String::new(),
             panel_request: 0,
-            terminal_editor,
+            terminal: None,
+            terminal_error: String::new(),
             terminal_menu: false,
-            terminal_busy: false,
             level,
             workspace: workspace.clone(),
             attachments: vec![],
@@ -532,7 +638,14 @@ impl App {
         }
     }
     fn tokens(&self) -> ThemeTokens {
-        ThemeTokens::new(self.dark())
+        let mut tokens = ThemeTokens::new(self.dark());
+        if let Some(value) = self.window_transparency {
+            tokens.base.a = f32::from(100 - value) / 100.;
+        }
+        tokens
+    }
+    fn transparency(&self) -> u8 {
+        ((1. - self.tokens().base.a) * 100.).round() as u8
     }
     fn dark(&self) -> bool {
         match self.theme_mode {
@@ -569,6 +682,12 @@ impl App {
         }
         if self.busy {
             subscriptions.push(iced::time::every(Duration::from_millis(30)).map(|_| Message::Tick));
+        }
+
+        if let Some(terminal) = &self.terminal
+            && matches!(self.workspace_panel, WorkspacePanel::Terminal)
+        {
+            subscriptions.push(terminal.subscription());
         }
 
         Subscription::batch(subscriptions)
@@ -916,13 +1035,13 @@ mod tests {
     fn store_bubble(app: &mut App) {
         let run = app
             .store
-            .begin_run(app.session, "halo")
+            .begin_run(app.session, "hello")
             .expect("seed bubble");
         app.store
             .complete_run(
                 run,
                 &qyroq_core::provider::Reply {
-                    content: "halo juga".into(),
+                    content: "Hello there".into(),
                     input_tokens: 1,
                     output_tokens: 1,
                     metered: false,
@@ -981,77 +1100,6 @@ mod tests {
         // Selection still goes through.
         let _ = app.update(Message::BubbleEdit(0, text_editor::Action::SelectAll));
         assert_eq!(app.bubbles[0].editor.text(), "Hello **world**");
-        drop(app);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[tokio::test]
-    async fn terminal_command_runs_shell() {
-        let out = super::tools::command(std::env::temp_dir(), "echo halo-terminal".into()).await;
-        // sandbox::output prefixes the exit status line.
-        assert_eq!(out.unwrap().trim(), "exit=0\nhalo-terminal");
-    }
-
-    #[test]
-    fn terminal_prompt_is_read_only_outside_the_input_zone() {
-        let root = std::env::temp_dir().join(format!(
-            "qyroq-terminal-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let database = root.join("qyroq.db");
-        let store = Store::open(&database).unwrap();
-        let mut app = App::new(store, database.clone(), Instant::now()).unwrap();
-        assert_eq!(app.terminal_editor.text(), "$ ");
-        // Typing at the prompt is accepted.
-        let _ = app.update(Message::TerminalEdit(text_editor::Action::Edit(
-            text_editor::Edit::Insert('e'),
-        )));
-        assert_eq!(app.terminal_editor.text(), "$ e");
-        // Move to the start of the line: edits there are dropped.
-        let _ = app.update(Message::TerminalEdit(text_editor::Action::Move(
-            text_editor::Motion::Home,
-        )));
-        let _ = app.update(Message::TerminalEdit(text_editor::Action::Edit(
-            text_editor::Edit::Insert('x'),
-        )));
-        assert_eq!(app.terminal_editor.text(), "$ e");
-        // Back at the end of the line, typing works again.
-        let _ = app.update(Message::TerminalEdit(text_editor::Action::Move(
-            text_editor::Motion::End,
-        )));
-        let _ = app.update(Message::TerminalEdit(text_editor::Action::Edit(
-            text_editor::Edit::Insert('c'),
-        )));
-        assert_eq!(app.terminal_editor.text(), "$ ec");
-        drop(app);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn terminal_run_command_flow() {
-        let root = std::env::temp_dir().join(format!(
-            "qyroq-terminal-run-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let database = root.join("qyroq.db");
-        let store = Store::open(&database).unwrap();
-        let mut app = App::new(store, database.clone(), Instant::now()).unwrap();
-        app.terminal_editor = text_editor::Content::with_text("$ echo halo-term");
-        let _ = app.update(Message::RunCommand);
-        assert!(app.terminal_busy);
-        assert!(app.terminal_editor.text().ends_with("echo halo-term\n"));
-        let _ = app.update(Message::CommandResult(Ok("exit=0\nhalo-term".into())));
-        assert!(!app.terminal_busy);
-        assert!(app.terminal_editor.text().ends_with("$ "));
-        assert!(app.terminal_editor.text().contains("halo-term"));
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1116,44 +1164,9 @@ mod tests {
         // Paste inserts at the cursor.
         let _ = app.update(Message::TextPasted(
             TextTarget::Composer,
-            Some("halo".to_string()),
+            Some("hello".to_string()),
         ));
-        assert_eq!(app.editor.text(), "halo");
-        drop(app);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn terminal_text_menu_paste_respects_input_zone() {
-        let root = std::env::temp_dir().join(format!(
-            "qyroq-terminal-menu-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let database = root.join("qyroq.db");
-        let store = Store::open(&database).unwrap();
-        let mut app = App::new(store, database.clone(), Instant::now()).unwrap();
-        assert_eq!(app.terminal_editor.text(), "$ ");
-        // Paste at the prompt is accepted.
-        let _ = app.update(Message::TextMenu(TextTarget::Terminal, true));
-        assert!(app.terminal_menu);
-        let _ = app.update(Message::TextPasted(
-            TextTarget::Terminal,
-            Some("echo hi".to_string()),
-        ));
-        assert_eq!(app.terminal_editor.text(), "$ echo hi");
-        // Move to the start of the line: paste there is dropped.
-        let _ = app.update(Message::TerminalEdit(text_editor::Action::Move(
-            text_editor::Motion::Home,
-        )));
-        let _ = app.update(Message::TextPasted(
-            TextTarget::Terminal,
-            Some("xx".to_string()),
-        ));
-        assert_eq!(app.terminal_editor.text(), "$ echo hi");
+        assert_eq!(app.editor.text(), "hello");
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -4,8 +4,7 @@ use std::path::{Path, PathBuf};
 
 pub struct Store(pub(crate) Connection);
 
-#[derive(Debug)]
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Session {
     pub id: i64,
     pub title: String,
@@ -16,11 +15,11 @@ pub fn data_path() -> Result<PathBuf> {
     let base = if let Some(value) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
         let path = PathBuf::from(value);
         if !path.is_absolute() {
-            return Err("XDG_DATA_HOME harus berupa path absolut".into());
+            return Err("XDG_DATA_HOME must be an absolute path".into());
         }
         path
     } else {
-        PathBuf::from(std::env::var_os("HOME").ok_or("HOME tidak tersedia")?).join(".local/share")
+        PathBuf::from(std::env::var_os("HOME").ok_or("HOME is unavailable")?).join(".local/share")
     };
     Ok(base.join("qyroq/qyroq.db"))
 }
@@ -40,7 +39,7 @@ impl Store {
         if matches!(version, 1 | 2) {
             let directory = path
                 .parent()
-                .ok_or("Direktori data tidak tersedia")?
+                .ok_or("The data directory is unavailable")?
                 .join("backups");
             std::fs::create_dir_all(&directory)?;
             #[cfg(unix)]
@@ -74,7 +73,7 @@ impl Store {
         connection.busy_timeout(std::time::Duration::from_secs(2))?;
         let version: u32 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if version > 4 {
-            return Err("Database berasal dari versi Qyroq yang lebih baru".into());
+            return Err("The database was created by a newer version of Qyroq".into());
         }
         connection.execute_batch(
             "PRAGMA foreign_keys=ON;
@@ -123,7 +122,7 @@ impl Store {
             }) {
                 continue;
             }
-            self.0.execute("UPDATE runs SET state='interrupted',detail='Proses terputus; tinjau jurnal dan checkpoint sebelum melanjutkan.' WHERE id=?", [id])?;
+            self.0.execute("UPDATE runs SET state='interrupted',detail='The process was interrupted. Review the journal and checkpoints before continuing.' WHERE id=?", [id])?;
             self.0.execute(
                 "UPDATE actions SET state='uncertain' WHERE run_id=? AND state='started'",
                 [id],
@@ -136,7 +135,7 @@ impl Store {
     pub fn sessions(&self) -> Result<Vec<Session>> {
         let mut statement = self
             .0
-            .prepare("SELECT id, title, profile_id FROM sessions ORDER BY id DESC")?;
+            .prepare("SELECT id, CASE title WHEN 'Sesi baru' THEN 'New chat' ELSE title END, profile_id FROM sessions ORDER BY id DESC")?;
         let rows = statement.query_map([], |row| {
             Ok(Session {
                 id: row.get(0)?,
@@ -271,7 +270,7 @@ impl Store {
 
     pub fn status(&self, session: i64) -> Result<String> {
         use rusqlite::OptionalExtension;
-        Ok(self.0.query_row("SELECT state || CASE WHEN detail='' THEN '' ELSE ': ' || detail END FROM runs WHERE session_id=? ORDER BY id DESC LIMIT 1", [session], |r| r.get(0)).optional()?.unwrap_or_else(|| "Siap · belum ada tugas".into()))
+        Ok(self.0.query_row("SELECT state || CASE WHEN detail='' THEN '' ELSE ': ' || detail END FROM runs WHERE session_id=? ORDER BY id DESC LIMIT 1", [session], |r| r.get(0)).optional()?.unwrap_or_else(|| "Ready · No tasks yet".into()))
     }
 
     pub fn setting(&self, key: &str, default: &str) -> Result<String> {
@@ -289,6 +288,12 @@ impl Store {
         self.0.execute("INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key, value])?;
         Ok(())
     }
+
+    pub fn clear_saved_approvals(&self) -> Result<()> {
+        self.0
+            .execute("DELETE FROM settings WHERE key GLOB 'approval:v1:*'", [])?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -299,7 +304,7 @@ mod tests {
     fn checkpoint_is_atomic_and_recovers_without_replaying() {
         let store = Store::initialize(Connection::open_in_memory().unwrap()).unwrap();
         let session = store.create_session().unwrap();
-        let run = store.begin_run(session, "uji checkpoint").unwrap();
+        let run = store.begin_run(session, "checkpoint test").unwrap();
         assert_eq!(store.recover().unwrap(), 0);
         store
             .0
@@ -308,7 +313,7 @@ mod tests {
         assert_eq!(store.recover().unwrap(), 1);
         assert!(store.status(session).unwrap().starts_with("interrupted"));
         let reply = crate::provider::Reply {
-            content: "hasil".into(),
+            content: "result".into(),
             input_tokens: 2,
             output_tokens: 3,
             metered: true,
@@ -327,9 +332,9 @@ mod tests {
         let store = Store::initialize(Connection::open_in_memory().unwrap()).unwrap();
         let first = store.create_session().unwrap();
         let second = store.create_session().unwrap();
-        let run = store.begin_run(first, "uji hapus").unwrap();
+        let run = store.begin_run(first, "delete test").unwrap();
         let reply = crate::provider::Reply {
-            content: "hasil".into(),
+            content: "result".into(),
             input_tokens: 1,
             output_tokens: 1,
             metered: false,
@@ -349,7 +354,7 @@ mod tests {
         {
             let store = Store::open(&path).unwrap();
             let session = store.create_session().unwrap();
-            store.begin_run(session, "sesi tersimpan").unwrap();
+            store.begin_run(session, "saved chat").unwrap();
             store.set_setting("model", "qwen3:4b").unwrap();
         }
         let store = Store::open(&path).unwrap();

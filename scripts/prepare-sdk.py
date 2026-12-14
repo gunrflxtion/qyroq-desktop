@@ -46,5 +46,5 @@ for link in (SDK / "usr/lib/x86_64-linux-gnu").glob("*.so*"):
         if runtime.exists():
             link.unlink()
             link.symlink_to(runtime)
-print(f"SDK siap: {SDK} ({len(packages)} paket; tanpa instalasi sistem)")
+print(f"SDK ready: {SDK} ({len(packages)} packages extracted locally)")
 

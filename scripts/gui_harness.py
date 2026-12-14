@@ -21,7 +21,7 @@ def wait_for(check, timeout=10):
         if value:
             return value
         time.sleep(0.04)
-    raise AssertionError("Timeout menunggu kondisi pengujian")
+    raise AssertionError("Timed out waiting for the test condition")
 
 
 class Desktop:
@@ -79,6 +79,25 @@ class Desktop:
 
     def key(self, key):
         self.xdo("key", "--clearmodifiers", key)
+
+    def approve_action(self, allow=True, always=False):
+        from PIL import ImageGrab
+        self.xdo("mousemove", "--window", self.window, "20", "40")
+        geometry = self.xdo("getwindowgeometry", "--shell", self.window)
+        values = dict(line.split("=", 1) for line in geometry.splitlines())
+        x, y, width, height = [int(values[name]) for name in ["X", "Y", "WIDTH", "HEIGHT"]]
+
+        def find_button():
+            image = ImageGrab.grab(xdisplay=self.env["DISPLAY"]).convert("RGB")
+            color = (37, 99, 235)
+            for row in range(height - 181, 64, -3):
+                for col in range(width - 325, 390, -4):
+                    if all(image.getpixel((x + col - offset, y + row)) == color
+                           for offset in (0, 8, 16, 24)):
+                        return col + (100 if always else -10 if allow else -124), row
+            return None
+
+        self.click(*wait_for(find_button))
 
     def capture(self, destination):
         from PIL import ImageGrab
