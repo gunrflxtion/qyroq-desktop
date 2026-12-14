@@ -66,12 +66,21 @@ impl Store {
         )?;
         Ok(())
     }
+    pub fn run_edited_workspace(&self, run: i64) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM actions WHERE run_id=? AND state='completed' AND tool IN ('file.write','file.patch','checkpoint.restore'))",
+            [run],
+            |row| row.get(0),
+        )?)
+    }
     pub fn recent_actions(&self, run: i64, limit: u32) -> Result<Vec<String>> {
         Ok(self.0.prepare("SELECT id||' · '||tool||' · '||state||char(10)||substr(output,1,180) FROM actions WHERE run_id=? ORDER BY id DESC LIMIT ?")?.query_map(params![run,limit.clamp(1,32)],|r|r.get(0))?.collect::<std::result::Result<_,_>>()?)
     }
     pub fn journal(&self, run: i64) -> Result<Vec<String>> {
-        Ok(self.0.prepare("SELECT id||' · '||tool||' · '||state||char(10)||arguments||char(10)||output FROM actions WHERE run_id=? ORDER BY id")?
-            .query_map([run],|r|r.get(0))?.collect::<std::result::Result<_,_>>()?)
+        Ok(self.0.prepare("SELECT entry FROM (
+            SELECT created_at AS ts, id AS seq, id||' · '||tool||' · '||state||char(10)||arguments||char(10)||output AS entry FROM actions WHERE run_id=?1
+            UNION ALL SELECT observed_at, 0, 'Refusal audit active at '||datetime(observed_at,'unixepoch')||' UTC' FROM refusal_audits WHERE run_id=?1
+        ) ORDER BY ts,seq")?.query_map([run],|r|r.get(0))?.collect::<std::result::Result<_,_>>()?)
     }
     pub fn save_backup(&self, action: i64, path: &str, content: Option<&[u8]>) -> Result<()> {
         self.0.execute(

@@ -92,6 +92,7 @@ impl Store {
                input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
                created_at INTEGER NOT NULL DEFAULT (unixepoch())
              );
+             CREATE TABLE IF NOT EXISTS refusal_audits(run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE, expires_at INTEGER NOT NULL, observed_at INTEGER NOT NULL DEFAULT (unixepoch()), PRIMARY KEY(run_id,expires_at));
              CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS run_owners(run_id INTEGER PRIMARY KEY REFERENCES runs(id), pid INTEGER NOT NULL, identity TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS run_workspaces(run_id INTEGER PRIMARY KEY REFERENCES runs(id),scope TEXT NOT NULL);
@@ -266,6 +267,14 @@ impl Store {
             params![if cancelled { "cancelled" } else { "failed" }, detail, run],
         )?;
         Ok(())
+    }
+
+    pub fn chat_status(&self, session: i64) -> Result<String> {
+        use rusqlite::OptionalExtension;
+        Ok(self.0.query_row(
+            "SELECT CASE WHEN state IN ('failed','cancelled','interrupted') THEN detail WHEN state='completed' THEN 'Completed' ELSE 'Ready' END FROM runs WHERE session_id=? ORDER BY id DESC LIMIT 1",
+            [session], |row| row.get(0),
+        ).optional()?.unwrap_or_else(|| "Ready".into()))
     }
 
     pub fn status(&self, session: i64) -> Result<String> {

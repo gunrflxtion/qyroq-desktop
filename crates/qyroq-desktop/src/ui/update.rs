@@ -25,11 +25,25 @@ impl App {
                 self.field_menu = None;
                 self.show_workspace_panel(WorkspacePanel::Chat);
                 self.route = route;
+                self.general_status.clear();
+                self.audit_left = self.red_team.seconds_left();
                 if route == Route::Automation {
                     self.load_automations();
                 }
                 self.agent_menu = None;
                 self.bubble_menu = None;
+                if route == Route::Chat {
+                    return self.restore_chat_scroll();
+                }
+            }
+            Message::ChatScrolled(session, offset)
+                if self.route == Route::Chat && session == self.session =>
+            {
+                self.chat_scroll = offset;
+            }
+            Message::LatestMessage => {
+                self.chat_scroll = 0.;
+                return self.restore_chat_scroll();
             }
             Message::Left => {
                 self.left = !self.left;
@@ -51,9 +65,9 @@ impl App {
                     self.show_workspace_panel(WorkspacePanel::Chat);
                     self.session = id;
                     self.goal.clear();
-                    self.actions.clear();
+                    self.workspace_edited = false;
                     self.renaming = None;
-                    if let Err(e) = self.reload() {
+                    if let Err(e) = self.load_chat() {
                         self.status = e.to_string();
                     }
                     self.agents = self.store.sessions().unwrap_or_default();
@@ -85,8 +99,8 @@ impl App {
                                 },
                             };
                             self.goal.clear();
-                            self.actions.clear();
-                            if let Err(e) = self.reload() {
+                            self.workspace_edited = false;
+                            if let Err(e) = self.load_chat() {
                                 self.status = e.to_string();
                             }
                             if let Some(profile_id) = self
@@ -101,7 +115,6 @@ impl App {
                             }
                             let _ = self.refresh_choices();
                         }
-                        self.status = "Agent deleted".into();
                     }
                     Err(e) => self.status = e.to_string(),
                 }
@@ -149,8 +162,8 @@ impl App {
                     self.route = Route::Chat;
                     self.renaming = None;
                     self.goal.clear();
-                    self.actions.clear();
-                    if let Err(e) = self.reload() {
+                    self.workspace_edited = false;
+                    if let Err(e) = self.load_chat() {
                         self.status = e.to_string();
                     }
                     if let Some(profile_id) = self
@@ -164,6 +177,7 @@ impl App {
                         self.select_profile(&profile);
                     }
                     let _ = self.refresh_choices();
+                    return self.restore_chat_scroll();
                 }
             }
             Message::RenameText(text) => self.rename_text = text,
@@ -300,7 +314,8 @@ impl App {
             }
             Message::CopyBubbleSelection(index) => {
                 self.bubble_menu = None;
-                if let Some(bubble) = self.bubbles.get(index) {
+                if let Some(bubble) = self.bubbles.get_mut(index) {
+                    bubble.selecting = false;
                     return iced::clipboard::write(
                         bubble
                             .editor
@@ -311,7 +326,8 @@ impl App {
             }
             Message::CopyBubble(index) => {
                 self.bubble_menu = None;
-                if let Some(bubble) = self.bubbles.get(index) {
+                if let Some(bubble) = self.bubbles.get_mut(index) {
+                    bubble.selecting = false;
                     return iced::clipboard::write(bubble.raw.clone());
                 }
             }
@@ -325,6 +341,9 @@ impl App {
                 if !action.is_edit()
                     && let Some(bubble) = self.bubbles.get_mut(index)
                 {
+                    if matches!(action, text_editor::Action::SelectAll) {
+                        bubble.selecting = true;
+                    }
                     bubble.editor.perform(action);
                 }
             }
@@ -339,12 +358,31 @@ impl App {
                 self.permission = None;
                 self.status = "Stopping…".into();
             }
-            Message::Tick => return self.poll(),
+            Message::Tick => {
+                self.audit_left = self.red_team.seconds_left();
+                return self.poll();
+            }
+            Message::RedTeam(enabled) => {
+                use qyroq_core::red_team::{MAX_DURATION_SECS, RedTeam};
+                let mode = if enabled {
+                    RedTeam::enable(MAX_DURATION_SECS)
+                } else {
+                    RedTeam::default()
+                };
+                match mode.save(&self.store) {
+                    Ok(()) => {
+                        self.red_team = mode;
+                        self.audit_left = mode.seconds_left();
+                        self.general_status.clear();
+                    }
+                    Err(error) => self.general_status = error.to_string(),
+                }
+            }
             Message::Service(service) if !self.saving => {
                 self.field_paste_id += 1;
                 self.field_menu = None;
                 self.service = service;
-                self.connected = false;
+                self.connected = None;
                 self.key.clear();
                 self.request_id += 1;
                 self.testing = false;
@@ -506,7 +544,7 @@ impl App {
                 }
             }
             Message::ResetApprovals => {
-                self.status = match self.store.clear_saved_approvals() {
+                self.general_status = match self.store.clear_saved_approvals() {
                     Ok(()) => "Saved approvals cleared".into(),
                     Err(error) => error.to_string(),
                 };
@@ -536,7 +574,7 @@ impl App {
                         self.endpoints[0].clear();
                         self.endpoint.clear();
                     }
-                    self.connected = false;
+                    self.connected = None;
                     self.request_id += 1;
                     self.testing = false;
                 }
@@ -562,21 +600,20 @@ impl App {
                         self.endpoint = endpoint.clone();
                     }
                     self.endpoints[index] = endpoint;
-                    self.connected = false;
+                    self.connected = None;
                     self.request_id += 1;
                     self.testing = false;
                 }
             }
             Message::Key(key) if !self.saving => {
                 self.key = key;
-                self.connected = false;
+                self.connected = None;
                 self.request_id += 1;
                 self.testing = false;
             }
             Message::Peek => self.peek = !self.peek,
             Message::Test if !self.testing && !self.saving => {
                 self.testing = true;
-                self.connected = false;
                 self.status = "Testing connection…".into();
                 self.request_id += 1;
                 let id = self.request_id;
@@ -595,7 +632,7 @@ impl App {
                 self.testing = false;
                 match result {
                     Ok(models) => {
-                        self.connected = true;
+                        self.connected = Some(true);
                         self.status = format!("Connected · {} models available", models.len());
                         self.model_names = models;
                         if !self.model.is_empty() && !self.model_names.contains(&self.model) {
@@ -604,7 +641,7 @@ impl App {
                         self.models = combo_box::State::new(self.model_names.clone());
                     }
                     Err(error) => {
-                        self.connected = false;
+                        self.connected = Some(false);
                         self.status = error;
                     }
                 }
@@ -1029,7 +1066,7 @@ impl App {
         self.goal = prompt;
         self.run = Some(run);
         self.busy = true;
-        self.actions.clear();
+        self.workspace_edited = false;
         self.live_markdown = markdown::Content::new();
         self.editor = text_editor::Content::new();
         self.attachments.clear();
@@ -1114,7 +1151,8 @@ impl App {
             .map_or_else(|error| Err(error.into()), |_| result);
             let _ = sender.send(Event::Finished(result));
         });
-        iced::widget::operation::snap_to_end("chat-feed")
+        self.chat_scroll = 0.;
+        self.restore_chat_scroll()
     }
     fn poll(&mut self) -> Task<Message> {
         let events = self
@@ -1134,9 +1172,8 @@ impl App {
                 Event::Delta(delta) => {
                     self.live_markdown.push_str(&delta);
                 }
-                Event::Progress(progress) => {
+                Event::Progress(_) => {
                     self.status = "Agent working…".into();
-                    self.actions.push(progress);
                 }
                 Event::Permission {
                     id,
@@ -1166,23 +1203,14 @@ impl App {
                     self.events = None;
                     self.status = match result {
                         Ok(_) => {
-                            self.connected = true;
+                            self.connected = Some(true);
                             "Completed".into()
                         }
-                        Err(e) => {
-                            self.connected = false;
-                            e.to_string()
-                        }
+                        Err(e) => e.to_string(),
                     };
                     self.live_markdown = markdown::Content::new();
                     if let Err(e) = self.reload() {
                         self.status = e.to_string();
-                    }
-                    if let Some(run) = self.run {
-                        self.actions = self
-                            .store
-                            .recent_actions(run, 16)
-                            .unwrap_or_else(|_| self.actions.clone());
                     }
                     qyroq_core::release_idle_memory();
                     if self.closing {
@@ -1191,7 +1219,16 @@ impl App {
                 }
             }
         }
-        iced::widget::operation::snap_to_end("chat-feed")
+        Task::none()
+    }
+    fn restore_chat_scroll(&self) -> Task<Message> {
+        iced::widget::operation::scroll_to(
+            "chat-feed",
+            iced::widget::operation::AbsoluteOffset {
+                x: 0.,
+                y: self.chat_scroll,
+            },
+        )
     }
     fn show_workspace_panel(&mut self, panel: WorkspacePanel) {
         self.panel_request += 1;

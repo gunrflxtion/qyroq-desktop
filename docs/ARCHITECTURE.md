@@ -36,17 +36,15 @@ Telegram search, or browser URL on this device. General Settings can clear
 the saved approvals. Read Only checks the tool against its read allowlist.
 Desktop tools use AT-SPI to locate controls and act in another application. The selected mode is saved and stays in effect
 throughout a run. I/O, step, token, and timeout limits apply. The local ledger
-records usage. Browser tools use an isolated Chrome profile by default.
+records usage. The desktop uses installed Chrome or Firefox by default.
 Telegram search reuses the current desktop session, fills the accessible
 search field, and reports matches that Telegram exposes.
-The browser selected in Settings applies to subsequent tasks until the app
-restarts or the user selects another browser. Chrome uses CDP, and Firefox
+The browser selected in Settings is retained across application restarts. Chrome uses CDP, and Firefox
 uses WebDriver BiDi. Each run opens a separate tab and requests approval for
 its actions. An explicit app launch or standalone URL reaches the local tool
 approval flow directly, including in Hybrid mode. A task starting with a
 request to open or use Firefox or Chrome routes web actions through the
-named browser. After approval, Qyroq can start a closed Firefox with local
-WebDriver BiDi. A running Firefox must have debugging enabled to attach.
+named browser. After approval, Qyroq can start an installed browser with a dedicated profile under the Qyroq data directory. Sign in manually in that profile once; the browser manages its session and expiry. A running Firefox must have debugging enabled to attach.
 When the selected browser is unavailable, the run reports its temporary
 profile fallback.
 

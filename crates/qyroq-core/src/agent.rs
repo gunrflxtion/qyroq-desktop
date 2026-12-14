@@ -136,9 +136,11 @@ pub enum Approval {
     Always,
 }
 
+#[derive(PartialEq, Eq)]
 pub(crate) enum TaskApproval {
     Desktop(String),
     Browser(String),
+    BrowseTask,
 }
 
 pub enum Event {
@@ -298,20 +300,40 @@ async fn ask(
     run: i64,
 ) -> Result<Reply> {
     engine::validate_context(&messages)?;
-    let reserve = ledger.reserve(config, &messages, system)?;
-    let usage = store.reserve_usage(run, role, reserve.1)?;
-    let reply = provider::complete_with_images(
-        config.clone(),
-        messages,
-        system,
-        ledger.options.effort,
-        (ledger.image_turn, &ledger.options.images),
-    )
-    .await?;
-    let actual = ledger.settle(reserve, &reply);
-    store.settle_usage(usage, &reply, actual)?;
-    ledger.check_reported_budget()?;
-    Ok(reply)
+    let mut retry_incomplete = true;
+    loop {
+        let audit = crate::red_team::RedTeam::load(store)?;
+        let annotated;
+        let system = if role == "executor" && audit.is_active() {
+            audit.record(store, run)?;
+            annotated = format!("{system}\n\n{}", crate::red_team::SYSTEM_SUFFIX);
+            &annotated
+        } else {
+            system
+        };
+        let reserve = ledger.reserve(config, &messages, system)?;
+        let usage = store.reserve_usage(run, role, reserve.1)?;
+        let result = provider::complete_with_images(
+            config.clone(),
+            messages.clone(),
+            system,
+            ledger.options.effort,
+            (ledger.image_turn, &ledger.options.images),
+        )
+        .await;
+        let reply = match result {
+            Err(error) if retry_incomplete && error.is::<provider::IncompleteReply>() => {
+                retry_incomplete = false;
+                ledger.metered = false;
+                continue;
+            }
+            other => other?,
+        };
+        let actual = ledger.settle(reserve, &reply);
+        store.settle_usage(usage, &reply, actual)?;
+        ledger.check_reported_budget()?;
+        return Ok(reply);
+    }
 }
 
 pub async fn perform(
@@ -403,16 +425,21 @@ pub async fn perform(
                     && url.password().is_none()
             })
             .map(|url| url.origin().ascii_serialization());
-        let reuse_task_approval = match (&context.task_approval, call.name.as_str()) {
-            (
-                Some(TaskApproval::Desktop(approved)),
-                "desktop.open" | "desktop.inspect" | "desktop.read",
-            ) => app.is_some_and(|app| crate::desktop::app_matches(approved, app)),
-            (Some(TaskApproval::Browser(approved)), "browser.text") => {
-                target["origin"].as_str() == Some(approved.as_str())
-            }
-            _ => false,
-        };
+        let reuse_task_approval =
+            context
+                .task_approvals
+                .iter()
+                .any(|scope| match (scope, call.name.as_str()) {
+                    (
+                        TaskApproval::Desktop(approved),
+                        "desktop.open" | "desktop.inspect" | "desktop.read" | "desktop.search",
+                    ) => app.is_some_and(|app| crate::desktop::app_matches(approved, app)),
+                    (TaskApproval::BrowseTask, "browser.navigate") => browser_origin.is_some(),
+                    (TaskApproval::Browser(approved), "browser.text" | "browser.wait") => {
+                        target["origin"].as_str() == Some(approved.as_str())
+                    }
+                    _ => false,
+                });
         let grant_scope = match call.name.as_str() {
             "desktop.open" | "desktop.inspect" | "desktop.search" => {
                 app.map(|app| TaskApproval::Desktop(app.to_owned()))
@@ -420,9 +447,22 @@ pub async fn perform(
             "browser.navigate" => browser_origin.map(TaskApproval::Browser),
             _ => None,
         };
+        let includes_search = matches!(
+            call.name.as_str(),
+            "desktop.open" | "desktop.inspect" | "desktop.search"
+        ) && app
+            .is_some_and(|name| crate::desktop::app_matches(name, "Telegram"));
         let remember_key = (needs_approval
-            && (matches!(call.name.as_str(), "desktop.open" | "desktop.search")
-                || (call.name == "browser.navigate" && grant_scope.is_some())))
+            && (matches!(
+                call.name.as_str(),
+                "desktop.open"
+                    | "desktop.search"
+                    | "desktop.inspect"
+                    | "desktop.read"
+                    | "terminal.run"
+                    | "browser.text"
+                    | "browser.wait"
+            ) || (call.name == "browser.navigate" && grant_scope.is_some())))
         .then(|| {
             let scope = serde_json::json!([
                 &context.workspace,
@@ -432,24 +472,38 @@ pub async fn perform(
                 format!("{:?}", context.browser_session),
                 context.requested_browser
             ]);
-            format!("approval:v1:{:x}", Sha256::digest(scope.to_string()))
+            if call.name == "terminal.run" {
+                let execution = serde_json::json!([
+                    &context.workspace,
+                    &call.arguments,
+                    context.full_access,
+                    &context.hybrid,
+                    context.escalated
+                ]);
+                return format!(
+                    "approval:v1:terminal:{:x}",
+                    Sha256::digest(execution.to_string())
+                );
+            }
+            let family = if call.name == "browser.navigate" {
+                "approval:v1:browse-task:"
+            } else if includes_search {
+                "approval:v1:telegram-search:"
+            } else {
+                "approval:v1:"
+            };
+            format!("{family}{:x}", Sha256::digest(scope.to_string()))
         });
+        let repeated_call = remember_key
+            .as_ref()
+            .is_some_and(|key| context.allowed_calls.contains(key));
         let remembered = match &remember_key {
             Some(key) => context.store.setting(key, "")? == "allow",
             None => false,
         };
         let browser = if signed_browser && call.name == "browser.navigate" {
             Some(
-                if context.requested_browser
-                    && matches!(
-                        context.browser_session,
-                        crate::integrations::BrowserSession::Firefox(_)
-                    )
-                {
-                    "Attaches to Firefox or starts it with local debugging if closed. If it cannot connect, uses a temporary profile without account access."
-                } else {
-                    "Uses a signed-in tab when available. If the browser cannot connect, opens this URL in a temporary profile without account access."
-                },
+                "Attach to the selected browser or open its dedicated Qyroq profile. Sign in manually there if needed. A temporary profile is used only if the selected browser is unavailable.",
             )
         } else if signed_browser {
             Some("Uses the current browser tab for this task.")
@@ -462,14 +516,17 @@ pub async fn perform(
             "target": target,
             "browser": browser,
             "task_scope": match &grant_scope {
+                Some(TaskApproval::Desktop(_)) if includes_search => Some("Allow covers opening Telegram, searching, and reading results during this task."),
                 Some(TaskApproval::Desktop(_)) => Some("Allow covers opening and reading this application for the current task. Other changes require approval."),
-                Some(TaskApproval::Browser(_)) => Some("Allow covers opening this URL and reading the same site for the current task. Other changes require approval."),
-                None => None,
+                Some(TaskApproval::Browser(_)) => Some("Allow opens this URL and reads this site. Always Allow remembers this starting URL and also covers visiting and reading other sites for this task. Posting and other changes still need approval."),
+                _ if call.name == "terminal.run" => Some("Always Allow remembers this exact command for this workspace and execution target. Changed commands require approval."),
+                _ => None,
             },
             "server": if call.name.starts_with("mcp.") { Some(&context.mcp) }
                       else if call.name.starts_with("lsp.") { Some(&context.lsp) } else { None },
         });
-        let decision = if reuse_task_approval || remembered {
+        let already_allowed = reuse_task_approval || remembered || repeated_call;
+        let decision = if already_allowed {
             Approval::Allow
         } else {
             events
@@ -483,15 +540,27 @@ pub async fn perform(
                 .map_err(|_| "The interface is unavailable to request approval")?;
             receiver.await.unwrap_or(Approval::Deny)
         };
-        if decision == Approval::Always
-            && let Some(key) = remember_key
+        if (decision == Approval::Always || remembered)
+            && matches!(grant_scope, Some(TaskApproval::Browser(_)))
+            && !context.task_approvals.contains(&TaskApproval::BrowseTask)
         {
-            context.store.set_setting(&key, "allow")?;
+            context.task_approvals.push(TaskApproval::BrowseTask);
+        }
+        if decision != Approval::Deny {
+            if let Some(key) = remember_key {
+                if decision == Approval::Always {
+                    context.store.set_setting(&key, "allow")?;
+                }
+                if call.name != "terminal.run" || decision == Approval::Always {
+                    context.allowed_calls.insert(key);
+                }
+            }
         }
         if decision != Approval::Deny
             && let Some(scope) = grant_scope
+            && !context.task_approvals.contains(&scope)
         {
-            context.task_approval = Some(scope);
+            context.task_approvals.push(scope);
         }
         decision != Approval::Deny
     };
@@ -556,7 +625,8 @@ pub async fn perform(
             Ok(output)
         }
         Err(error) => {
-            let uncertain = !tools::read_only(&call.name)
+            let uncertain = !error.is::<crate::integrations::CertificateBlocked>()
+                && !tools::read_only(&call.name)
                 && !matches!(
                     call.name.as_str(),
                     "desktop.inspect" | "desktop.read" | "desktop.search"
@@ -754,6 +824,7 @@ async fn execute(
             tools::CATALOG
         }
     );
+    instructions.push_str(" Group related read-only terminal checks for the same task into one command for review. Keep changes and external transactions separate. In your final answer, lead with the result and use natural, direct language. For research, link to sources you actually read. Omit tool logs and routine status updates from the answer.");
     if context.browser_session != crate::integrations::BrowserSession::Temporary {
         instructions.push_str(&format!(
             " Browser tools use a new tab in the user's {} session for this run. Keep to the user's requested sites and actions. Use the browser's existing sign-in only. Do not log in, enter credentials, read or export passwords, tokens, or cookies, or send messages or publish content without explicit user authorization. If the site requires sign-in, ask the user to sign in manually.",
@@ -968,6 +1039,12 @@ async fn execute(
             }
             Decision::Tool { name, arguments } => {
                 tool_calls += 1;
+                let name = match name.as_str() {
+                    "browser_open" => "browser.navigate".to_owned(),
+                    "browser_text" => "browser.text".to_owned(),
+                    "browser_wait" => "browser.wait".to_owned(),
+                    _ => name,
+                };
                 let call = Call { name, arguments };
                 if options.access_mode == AccessMode::ReadOnly
                     && !tools::read_only(&call.name)

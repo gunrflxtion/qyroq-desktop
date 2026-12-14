@@ -31,7 +31,8 @@ pub struct Context {
     pub desktop_browser: bool,
     pub browser_session: crate::integrations::BrowserSession,
     pub(crate) requested_browser: bool,
-    pub(crate) task_approval: Option<crate::agent::TaskApproval>,
+    pub(crate) allowed_calls: std::collections::HashSet<String>,
+    pub(crate) task_approvals: Vec<crate::agent::TaskApproval>,
     pub desktop: crate::desktop::Desktop,
     browser_fallback: bool,
     pub plugins: Vec<crate::plugins::Plugin>,
@@ -44,7 +45,7 @@ pub struct Context {
     cloud_shell_ready: bool,
 }
 
-pub const CATALOG: &str = "file.list {path?}; file.read {path,start_line?:0,max_lines?:200}; file.search {path,query}; file.write {path,content}; file.patch {path,old,new} replaces exactly one occurrence (preferred for edits); run.journal {}; checkpoint.restore {action_id}; terminal.run {argv:[program,args],network?:bool}; git.status {}; git.diff {}; git.log {}; memory.search {query?}; memory.save {content}; memory.delete {id}; mcp.list {}; mcp.call {tool,arguments}; lsp.symbols {query?}; lsp.hover {path,line,character}; lsp.definition {path,line,character}; lsp.completion {path,line,character}; lsp.diagnostics {path}; browser.navigate {url}; browser.click {selector}; browser.type {selector,text}; browser.text {selector?}; browser.screenshot {path}";
+pub const CATALOG: &str = "file.list {path?}; file.read {path,start_line?:0,max_lines?:200}; file.search {path,query}; file.write {path,content}; file.patch {path,old,new} replaces exactly one occurrence (preferred for edits); run.journal {}; checkpoint.restore {action_id}; terminal.run {argv:[program,args],network?:bool}; git.status {}; git.diff {}; git.log {}; memory.search {query?}; memory.save {content}; memory.delete {id}; mcp.list {}; mcp.call {tool,arguments}; lsp.symbols {query?}; lsp.hover {path,line,character}; lsp.definition {path,line,character}; lsp.completion {path,line,character}; lsp.diagnostics {path}; browser.navigate {url}; browser.click {selector}; browser.type {selector,text}; browser.text {selector?}; browser.wait {selector}; browser.screenshot {path}";
 
 pub fn read_only(name: &str) -> bool {
     matches!(
@@ -186,7 +187,8 @@ impl Context {
             desktop_browser: false,
             browser_session: crate::integrations::BrowserSession::Temporary,
             requested_browser: false,
-            task_approval: None,
+            allowed_calls: Default::default(),
+            task_approvals: Vec::new(),
             desktop: crate::desktop::Desktop::default(),
             browser_fallback: false,
             plugins: vec![],
@@ -518,9 +520,14 @@ impl Context {
                     use crate::integrations::{Browser, BrowserSession};
                     let browser = match session {
                         BrowserSession::Firefox(port)
-                            if self.requested_browser && name == "browser.navigate" =>
+                            if self.desktop_browser && name == "browser.navigate" =>
                         {
                             Browser::open_requested_firefox(port).await
+                        }
+                        BrowserSession::Chrome
+                            if self.desktop_browser && name == "browser.navigate" =>
+                        {
+                            Browser::open_installed_chrome().await
                         }
                         _ => Browser::open(session, self.desktop_browser).await,
                     };
@@ -528,7 +535,8 @@ impl Context {
                         Ok(browser) => browser,
                         Err(error)
                             if name == "browser.navigate"
-                                && session != crate::integrations::BrowserSession::Temporary =>
+                                && session != crate::integrations::BrowserSession::Temporary
+                                && (!self.desktop_browser || !session.available()) =>
                         {
                             let browser = crate::integrations::Browser::launch(
                                 self.desktop_browser,

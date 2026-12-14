@@ -48,20 +48,16 @@ The Settings icon uses the supplied [Icons8 asset](https://icons8.com).
 
 ## Signed-in browser
 
-Open **Settings → Browser** to choose a signed-in browser for your next
-message. Qyroq opens a separate tab in that browser profile. The next run
-returns to the temporary browser unless you make another selection.
+Choose **Use Chrome** or **Use Firefox** in **Settings → Browser**.
+The choice persists across Qyroq restarts. Qyroq attaches to an enabled
+local debugging endpoint or starts the installed browser with a dedicated
+profile in its data directory. The personal browser can remain open.
 
-- **Chrome 144 or later:** Open Chrome setup, enable remote debugging at
-  `chrome://inspect/#remote-debugging`, then select **Use Chrome for next
-  message**. Approve the request in Chrome.
-  [Chrome documentation](https://developer.chrome.com/docs/devtools/agents/get-started/configuration/)
-- **Firefox:** Close Firefox normally, then choose **Start Firefox with
-  debugging** to open its default profile. If Firefox already has a local
-  WebDriver BiDi port, enter that port and select **Use Firefox for next
-  message**. For a different profile, start Firefox with
-  `firefox --new-instance -P PROFILE --remote-debugging-port 9223`.
-  [Firefox documentation](https://developer.mozilla.org/en-US/docs/Web/WebDriver/How_to/Create_BiDi_connection)
+To reuse a personal session, enable remote debugging in Chrome or select
+the port of a Firefox instance started with WebDriver BiDi. For a dedicated
+profile, sign in manually once in its window. The browser retains the
+session until sign-out or expiry. **Use temporary browser** selects an
+isolated session explicitly.
 
 Sign in yourself in the browser. Qyroq uses the session through its tab and
 keeps credential storage in the browser. Browser text retrieved for a task

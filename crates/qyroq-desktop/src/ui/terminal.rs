@@ -44,6 +44,7 @@ struct Signals {
     id: u64,
     changed: Notify,
     exited: AtomicBool,
+    dark: AtomicBool,
     size: Mutex<WindowSize>,
     sender: OnceLock<EventLoopSender>,
 }
@@ -88,7 +89,9 @@ impl EventListener for Listener {
         match event {
             Event::Wakeup | Event::CursorBlinkingChange => self.0.changed.notify_one(),
             Event::PtyWrite(text) => self.reply(text),
-            Event::ColorRequest(index, respond) => self.reply(respond(palette(index))),
+            Event::ColorRequest(index, respond) => {
+                self.reply(respond(palette(index, self.0.dark.load(Ordering::Relaxed))))
+            }
             Event::TextAreaSizeRequest(respond) => {
                 if let Ok(size) = self.0.size.lock() {
                     self.reply(respond(*size));
@@ -116,7 +119,7 @@ fn events(listener: &Listener) -> impl iced::futures::Stream<Item = Message> + u
 }
 
 impl Session {
-    pub(super) fn start(workspace: &Path) -> qyroq_core::Result<Self> {
+    pub(super) fn start(workspace: &Path, dark: bool) -> qyroq_core::Result<Self> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let size = Size { rows: 24, cols: 80 };
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -124,6 +127,7 @@ impl Session {
             id,
             changed: Notify::new(),
             exited: AtomicBool::new(false),
+            dark: AtomicBool::new(dark),
             size: Mutex::new(size.window()),
             sender: OnceLock::new(),
         }));
@@ -250,7 +254,7 @@ impl App {
         {
             return;
         }
-        match Session::start(&self.workspace) {
+        match Session::start(&self.workspace, self.dark()) {
             Ok(terminal) => {
                 self.terminal = Some(terminal);
                 self.terminal_error.clear();
@@ -262,7 +266,16 @@ impl App {
     pub(super) fn terminal_panel(&self) -> Element<'_, Message> {
         let mut body = column![self.dialog_header("Terminal")].spacing(12);
         if let Some(terminal) = &self.terminal {
-            body = body.push(text(terminal.workspace.display().to_string()).size(11));
+            terminal
+                .listener
+                .0
+                .dark
+                .store(self.dark(), Ordering::Relaxed);
+            body = body.push(
+                text(terminal.workspace.display().to_string())
+                    .size(11)
+                    .color(self.tokens().secondary),
+            );
             body = body.push(self.text_context(
                 TextTarget::Terminal,
                 screen::Surface::view(terminal, !self.terminal_menu),
@@ -289,7 +302,7 @@ impl App {
     }
 }
 
-fn palette(index: usize) -> Rgb {
+fn palette(index: usize, dark: bool) -> Rgb {
     const ANSI: [[u8; 3]; 16] = [
         [29, 34, 42],
         [242, 103, 102],
@@ -308,17 +321,48 @@ fn palette(index: usize) -> Rgb {
         [153, 235, 241],
         [247, 250, 255],
     ];
+    const LIGHT: [[u8; 3]; 16] = [
+        [31, 35, 40],
+        [173, 40, 47],
+        [24, 104, 52],
+        [125, 88, 0],
+        [27, 82, 166],
+        [119, 55, 155],
+        [10, 102, 118],
+        [85, 94, 105],
+        [94, 103, 115],
+        [186, 42, 65],
+        [16, 117, 65],
+        [145, 96, 5],
+        [32, 91, 194],
+        [131, 62, 166],
+        [0, 110, 128],
+        [224, 229, 235],
+    ];
+    let ansi = if dark { &ANSI } else { &LIGHT };
     let [r, g, b] = match index {
-        0..=15 => ANSI[index],
+        0..=15 => ansi[index],
         16..=231 => {
             let v = index - 16;
             let component = |n| if n == 0 { 0 } else { (55 + 40 * n) as u8 };
             [component(v / 36), component(v / 6 % 6), component(v % 6)]
         }
         232..=255 => [(8 + 10 * (index - 232)) as u8; 3],
-        x if x == NamedColor::Background as usize => [16, 19, 25],
-        259..=266 => ANSI[index - 259].map(|v| (u16::from(v) * 2 / 3) as u8),
-        _ => [231, 237, 245],
+        x if x == NamedColor::Background as usize => {
+            if dark {
+                [38, 45, 56]
+            } else {
+                [255, 255, 255]
+            }
+        }
+        259..=266 => ansi[index - 259].map(|v| (u16::from(v) * 2 / 3) as u8),
+        _ => {
+            if dark {
+                [240, 246, 252]
+            } else {
+                [31, 35, 40]
+            }
+        }
     };
     Rgb { r, g, b }
 }

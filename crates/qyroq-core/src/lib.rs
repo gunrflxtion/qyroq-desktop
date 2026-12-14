@@ -10,6 +10,7 @@ mod native_tools;
 mod persistence;
 pub mod plugins;
 pub mod provider;
+pub mod red_team;
 pub mod sandbox;
 pub mod store;
 pub mod tools;

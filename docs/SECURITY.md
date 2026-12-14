@@ -21,7 +21,7 @@ without encryption. GitHub Cloud Sync sends selected preferences, chat text,
 and provider profiles to the configured private repository.
 
 Temporary browser tasks use a separate Chrome profile. For a signed-in
-task, the user selects Chrome or Firefox for the next run. Qyroq connects
+task, the user selects Chrome or Firefox in Browser Settings. Qyroq connects
 over loopback and creates a dedicated tab. The browser manages its
 credentials. The action journal omits text entered into the signed-in tab,
 text read from it, and navigation URL details beyond the origin.

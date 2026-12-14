@@ -93,10 +93,13 @@ impl App {
         self.key.clear();
         self.peek = false;
         self.testing = false;
-        self.connected = false;
+        self.connected = None;
         self.request_id += 1;
     }
     pub(super) fn select_profile(&mut self, profile: &ProviderProfile) {
+        if self.profile_id != Some(profile.id) || self.endpoint != profile.endpoint {
+            self.connected = None;
+        }
         self.profile_id = Some(profile.id);
         self.service = profile.service;
         self.endpoints = if profile.endpoints.is_empty() {
@@ -110,7 +113,6 @@ impl App {
         self.models = combo_box::State::new(self.model_names.clone());
         self.key.clear();
         self.peek = false;
-        self.connected = false;
         self.testing = false;
         self.request_id += 1;
     }

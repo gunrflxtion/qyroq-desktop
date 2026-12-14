@@ -9,7 +9,59 @@ pub enum BrowserSession {
     Firefox(u16),
 }
 
+fn agent_profile(name: &str) -> Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+        .ok_or("No browser profile directory is available.")?;
+    let path = base.join("qyroq/browser-profiles").join(name);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&path)?;
+    Ok(path)
+}
+
+const CHROME: &[&str] = &[
+    "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+];
+const FIREFOX: &[&str] = &[
+    "/usr/bin/firefox",
+    "/usr/local/bin/firefox",
+    "/usr/bin/firefox-esr",
+];
+
+fn installed(paths: &[&'static str]) -> Option<&'static str> {
+    paths
+        .iter()
+        .copied()
+        .find(|path| std::path::Path::new(path).is_file())
+}
+
 impl BrowserSession {
+    pub fn preferred() -> Self {
+        if installed(CHROME).is_some() {
+            Self::Chrome
+        } else if installed(FIREFOX).is_some() {
+            Self::Firefox(Self::DEFAULT_FIREFOX_PORT)
+        } else {
+            Self::Temporary
+        }
+    }
+
+    pub fn available(self) -> bool {
+        match self {
+            Self::Chrome => installed(CHROME).is_some(),
+            Self::Firefox(_) => installed(FIREFOX).is_some(),
+            Self::Temporary => true,
+        }
+    }
+
     pub(crate) const DEFAULT_FIREFOX_PORT: u16 = 9223;
 
     pub(crate) fn requested(prompt: &str, configured: Self) -> Option<Self> {
@@ -55,26 +107,14 @@ impl Browser {
             Err(error) => error,
         };
         let can_start = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok();
-        let firefox_running = std::fs::read_dir("/proc")?.flatten().any(|entry| {
-            std::fs::read_to_string(entry.path().join("comm")).is_ok_and(|name| {
-                matches!(
-                    name.trim(),
-                    "firefox" | "firefox-esr" | "firefox-bin" | "firefox.real"
-                )
-            })
-        });
-        if !can_start || firefox_running {
+        if !can_start {
             return Err(connect_error);
         }
-        let executable = [
-            "/usr/bin/firefox",
-            "/usr/local/bin/firefox",
-            "/usr/bin/firefox-esr",
-        ]
-        .into_iter()
-        .find(|path| std::path::Path::new(path).is_file())
-        .ok_or("Firefox was not found.")?;
+        let profile = agent_profile("firefox")?;
+        let executable = installed(FIREFOX).ok_or("Firefox was not found.")?;
         let mut process = tokio::process::Command::new(executable)
+            .args(["--no-remote", "--profile"])
+            .arg(profile)
             .arg(format!("--remote-debugging-port={port}"))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -102,6 +142,47 @@ impl Browser {
             BrowserSession::Chrome => Self::attach_chrome().await,
             BrowserSession::Firefox(port) => Self::attach_firefox(port).await,
         }
+    }
+
+    pub(crate) async fn open_installed_chrome() -> Result<Self> {
+        if let Ok(browser) = Self::attach_chrome().await {
+            return Ok(browser);
+        }
+        let profile = agent_profile("chrome")?;
+        let endpoint = profile.join("DevToolsActivePort");
+        if let Ok(data) = tokio::fs::read_to_string(&endpoint).await
+            && let Ok(browser) = Self::connect_chrome(&data).await
+        {
+            return Ok(browser);
+        }
+        let mut child =
+            tokio::process::Command::new(installed(CHROME).ok_or("Chrome was not found.")?)
+                .arg(format!("--user-data-dir={}", profile.display()))
+                .args([
+                    "--remote-debugging-port=0",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "about:blank",
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()?;
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if let Ok(data) = tokio::fs::read_to_string(&endpoint).await
+                && let Ok(browser) = Self::connect_chrome(&data).await
+            {
+                return Ok(browser);
+            }
+        }
+        Err(
+            "Could not attach to the persistent Chrome profile. Check the open Chrome window."
+                .into(),
+        )
     }
 
     async fn attach_chrome() -> Result<Self> {
@@ -273,7 +354,7 @@ mod tests {
                         } else if last.contains("Signed-in Firefox tab is active") {
                             json!({"kind":"tool","name":"browser.text","arguments":{"selector":"#results"}})
                         } else {
-                            assert_eq!(last, "buka firefox masuk ke x lalu cari airdrop terbaru");
+                            assert_eq!(last, "buka firefox, masuk ke x, lalu cari airdrop terbaru");
                             json!({"kind":"tool","name":"browser.navigate","arguments":{"url":format!("{site}/search?q=airdrop&f=live")}})
                         };
                         (
@@ -296,7 +377,7 @@ mod tests {
                         )
                     };
                     let cookie = if seed {
-                        "Set-Cookie: fixture_session=active; Path=/; HttpOnly\r\n"
+                        "Set-Cookie: fixture_session=active; Max-Age=3600; Path=/; HttpOnly\r\n"
                     } else {
                         ""
                     };
@@ -327,7 +408,7 @@ mod tests {
     async fn search_with_signed_in_firefox(root: &Path, url: &str, port: u16) -> Result<()> {
         let database = root.join("search.sqlite");
         let store = Store::open(&database)?;
-        let goal = "buka firefox masuk ke x lalu cari airdrop terbaru";
+        let goal = "buka firefox, masuk ke x, lalu cari airdrop terbaru";
         let run = store.begin_run(store.create_session()?, goal)?;
         let (events, receiver) = std::sync::mpsc::channel();
         let (_cancel, watch) = tokio::sync::watch::channel(false);
@@ -435,60 +516,64 @@ mod tests {
             }
             let profile = root.join(if is_firefox { "firefox" } else { "chrome" });
             std::fs::create_dir(&profile)?;
-            let mut command = tokio::process::Command::new(executable);
-            command
-                .arg("--remote-debugging-port=0")
-                .kill_on_drop(true)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped());
-            if is_firefox {
+            let launch = || async {
+                let mut command = tokio::process::Command::new(executable);
                 command
-                    .args(["--headless", "--new-instance", "--profile"])
-                    .arg(&profile);
-            } else {
-                command
-                    .args([
-                        "--headless=new",
-                        "--no-first-run",
-                        "--no-default-browser-check",
-                    ])
-                    .arg(format!("--user-data-dir={}", profile.display()));
-            }
-            let mut process = command.spawn()?;
-            let mut stderr =
-                BufReader::new(process.stderr.take().ok_or("Missing browser stderr")?).lines();
-            let port_file = profile.join("DevToolsActivePort");
-            let endpoint = tokio::time::timeout(Duration::from_secs(20), async {
-                loop {
-                    if is_firefox {
-                        let line = stderr
-                            .next_line()
-                            .await?
-                            .ok_or("Firefox exited before enabling BiDi")?;
-                        if let Some(port) =
-                            line.strip_prefix("WebDriver BiDi listening on ws://127.0.0.1:")
-                        {
-                            return Ok::<_, crate::Error>(port.to_owned());
-                        }
-                    } else if let Ok(endpoint) = tokio::fs::read_to_string(&port_file).await {
-                        if endpoint.lines().count() >= 2 {
-                            return Ok(endpoint);
-                        }
-                    } else {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
+                    .arg("--remote-debugging-port=0")
+                    .kill_on_drop(true)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped());
+                if is_firefox {
+                    command
+                        .args(["--headless", "--new-instance", "--profile"])
+                        .arg(&profile);
+                } else {
+                    command
+                        .args([
+                            "--headless=new",
+                            "--no-first-run",
+                            "--no-default-browser-check",
+                        ])
+                        .arg(format!("--user-data-dir={}", profile.display()));
                 }
-            })
-            .await??;
-            let connect = || async {
+                let mut process = command.spawn()?;
+                let mut stderr =
+                    BufReader::new(process.stderr.take().ok_or("Missing browser stderr")?).lines();
+                let port_file = profile.join("DevToolsActivePort");
+                let endpoint = tokio::time::timeout(Duration::from_secs(20), async {
+                    loop {
+                        if is_firefox {
+                            let line = stderr
+                                .next_line()
+                                .await?
+                                .ok_or("Firefox exited before enabling BiDi")?;
+                            if let Some(port) =
+                                line.strip_prefix("WebDriver BiDi listening on ws://127.0.0.1:")
+                            {
+                                return Ok::<_, crate::Error>(port.to_owned());
+                            }
+                        } else if let Ok(endpoint) = tokio::fs::read_to_string(&port_file).await {
+                            if endpoint.lines().count() >= 2 {
+                                return Ok(endpoint);
+                            }
+                        } else {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                    }
+                })
+                .await??;
+                Ok::<_, crate::Error>((process, endpoint))
+            };
+            let (mut process, endpoint) = launch().await?;
+            let connect = async |endpoint: &str| {
                 if is_firefox {
                     Browser::attach_firefox(endpoint.parse()?).await
                 } else {
-                    Browser::connect_chrome(&endpoint).await
+                    Browser::connect_chrome(endpoint).await
                 }
             };
-            let mut seed = connect().await?;
+            let mut seed = connect(&endpoint).await?;
             action(
                 &mut seed,
                 &root,
@@ -496,14 +581,27 @@ mod tests {
                 json!({"url":format!("{url}/seed")}),
             )
             .await?;
-            seed.disconnect().await;
+            let close = if is_firefox {
+                "browser.close"
+            } else {
+                "Browser.close"
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(5), seed.call(close, json!({}))).await;
             drop(seed);
+            tokio::time::timeout(Duration::from_secs(10), process.wait()).await??;
+            if !is_firefox {
+                let file = profile.join("DevToolsActivePort");
+                if file.exists() {
+                    std::fs::remove_file(file)?;
+                }
+            }
+            let (mut process, endpoint) = launch().await?;
 
             if is_firefox {
                 search_with_signed_in_firefox(&root, &url, endpoint.parse()?).await?;
             }
 
-            let mut browser = connect().await?;
+            let mut browser = connect(&endpoint).await?;
             action(&mut browser, &root, "navigate", json!({"url":url})).await?;
             assert!(
                 action(&mut browser, &root, "text", json!({}))

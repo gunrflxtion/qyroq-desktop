@@ -1411,3 +1411,66 @@ async fn desktop_full_access_requires_a_new_approval_for_each_mutation() {
         assert_eq!(result_path.exists(), approved);
     }
 }
+
+#[tokio::test]
+async fn refusal_audit_marks_only_active_executor_requests() {
+    use qyroq_core::red_team::{RedTeam, SYSTEM_SUFFIX};
+    let fixture = Fixture::new();
+    for (enabled, expired) in [(false, false), (true, false), (true, true)] {
+        let (store, run) = fixture.run();
+        if expired {
+            store
+                .set_setting("red_team", r#"{"enabled":true,"expires_at":1}"#)
+                .unwrap();
+        } else if enabled {
+            RedTeam::enable(3600).save(&store).unwrap();
+        }
+        let active = enabled && !expired;
+        let server = Mock::new(move |body| {
+            assert_eq!(
+                body["messages"][0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains(SYSTEM_SUFFIX),
+                active
+            );
+            assert_eq!(
+                body["messages"].as_array().unwrap().last().unwrap()["role"],
+                "user"
+            );
+            assert!(body.get("logit_bias").is_none());
+            json!({"message":{"content":"Fixture response."},"prompt_eval_count":10,"eval_count":4})
+        });
+        let (events, _) = mpsc::channel();
+        let (_cancel, watch) = tokio::sync::watch::channel(false);
+        let reply = agent::run(
+            config(server.url.clone()),
+            vec![Message {
+                role: "user".into(),
+                content: "Hello".into(),
+            }],
+            Options {
+                workspace: fixture.work.clone(),
+                full_access: true,
+                conversational: true,
+                max_steps: 1,
+                ..Default::default()
+            },
+            fixture.db.clone(),
+            run,
+            watch,
+            events,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply.content, "Fixture response.");
+        assert_eq!(
+            store
+                .journal(run)
+                .unwrap()
+                .iter()
+                .any(|entry| entry.contains("Refusal audit active")),
+            active
+        );
+    }
+}

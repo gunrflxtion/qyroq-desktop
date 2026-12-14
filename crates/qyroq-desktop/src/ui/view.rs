@@ -33,11 +33,15 @@ fn icon_button<'a>(icon: Icon, message: Message) -> iced::widget::Button<'a, Mes
 /// Keep the dropdown label centered with its chevron on the right.
 fn centered_dropdown<'a>(label: String, size: f32) -> Element<'a, Message> {
     widget::stack![
-        container(text(label).size(size))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .center_x(Length::Fill)
-            .align_y(alignment::Vertical::Center),
+        container(
+            text(label)
+                .size(size)
+                .wrapping(widget::text::Wrapping::None)
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center_x(Length::Fill)
+        .align_y(alignment::Vertical::Center),
         container(icons::view(Icon::Chevron).width(12).height(12))
             .width(Length::Fill)
             .height(Length::Fill)
@@ -216,9 +220,10 @@ impl App {
                 (Route::Mcp, Icon::Mcp, "MCP"),
                 (Route::Lsp, Icon::Lsp, "LSP"),
                 (Route::Automation, Icon::Automation, "Automation"),
-                (Route::Plugins, Icon::Mcp, "Plugins"),
-                (Route::CloudSync, Icon::Provider, "Cloud Sync"),
-                (Route::Browser, Icon::Provider, "Browser"),
+                (Route::Plugins, Icon::Plugins, "Plugins"),
+                (Route::CloudSync, Icon::CloudSync, "Cloud Sync"),
+                (Route::Browser, Icon::Browser, "Browser"),
+                (Route::Advanced, Icon::Advanced, "Advanced"),
             ] {
                 top = top.push(nav(
                     icon,
@@ -326,7 +331,7 @@ impl App {
         let t = self.tokens();
         let status_color = if self.busy {
             Color::from_rgb8(210, 153, 34)
-        } else if self.connected {
+        } else if self.connected == Some(true) {
             Color::from_rgb8(63, 185, 80)
         } else {
             t.muted
@@ -344,10 +349,10 @@ impl App {
                     "Agent idle"
                 })
                 .size(10),
-                text(if self.connected {
-                    "· Connected"
-                } else {
-                    "· Not connected"
+                text(match self.connected {
+                    Some(true) => "· Connected",
+                    Some(false) => "· Not connected",
+                    None => "",
                 })
                 .size(10)
                 .color(t.muted)
@@ -406,6 +411,11 @@ impl App {
         let t = self.tokens();
         let top = row![
             Space::new().width(Length::Fill),
+            (self.chat_scroll > 1.).then(|| widget::tooltip(
+                icon_button(Icon::ArrowDown, Message::LatestMessage),
+                "Jump to latest message",
+                widget::tooltip::Position::Bottom,
+            )),
             if !self.right {
                 icon_button(Icon::PanelRight, Message::Right)
             } else {
@@ -475,15 +485,27 @@ impl App {
                         );
                     }
                 }
-                card = card.push(
-                    widget::text_editor(&bubble.editor)
-                        .on_action(move |action| Message::BubbleEdit(index, action))
-                        .height(Length::Shrink)
-                        .size(13)
-                        .padding(0)
-                        .style(theme::editor),
-                );
-                if index == self.bubbles.len() - 1 && !self.actions.is_empty() {
+                if let Some(content) = &bubble.formatted
+                    && !bubble.selecting
+                {
+                    card = card.push(
+                        markdown::view(
+                            content.items(),
+                            markdown::Settings::with_text_size(13, self.theme()),
+                        )
+                        .map(Message::Link),
+                    );
+                } else {
+                    card = card.push(
+                        widget::text_editor(&bubble.editor)
+                            .on_action(move |action| Message::BubbleEdit(index, action))
+                            .height(Length::Shrink)
+                            .size(13)
+                            .padding(0)
+                            .style(theme::editor),
+                    );
+                }
+                if index == self.bubbles.len() - 1 && self.workspace_edited {
                     let mut actions = row![
                         button("View Diff")
                             .style(theme::quiet)
@@ -497,9 +519,7 @@ impl App {
                                 .on_press(Message::Tests),
                         );
                     }
-                    card = card
-                        .push(actions)
-                        .push(text("Agent status: Finished").size(10).color(t.muted));
+                    card = card.push(actions);
                 }
                 let copy = button(icons::view(Icon::Copy).width(14).height(14))
                     .padding([2, 6])
@@ -518,47 +538,46 @@ impl App {
         }
         if let Some(request) = &self.permission {
             use qyroq_core::agent::Approval;
-            feed =
-                feed.push(
-                    container(
-                        column![
-                            text(&request.title).size(15),
-                            request.scope.as_ref().map(|scope| text(scope).size(12)),
-                            container(
-                                scrollable(text(&request.details).font(Font::MONOSPACE).size(12))
-                                    .height(Length::Shrink)
-                            )
-                            .max_height(160.),
-                            row![
-                                Space::new().width(Length::Fill),
-                                button("Deny")
-                                    .width(100)
+            feed = feed.push(
+                container(
+                    column![
+                        text(&request.title).size(15),
+                        request.scope.as_ref().map(|scope| text(scope).size(12)),
+                        container(
+                            scrollable(text(&request.details).font(Font::MONOSPACE).size(12))
+                                .height(Length::Shrink)
+                        )
+                        .max_height(160.),
+                        row![
+                            Space::new().width(Length::Fill),
+                            button("Deny")
+                                .width(100)
+                                .padding([8, 18])
+                                .style(theme::outlined)
+                                .on_press(Message::Permission(request.id, Approval::Deny)),
+                            button("Allow")
+                                .width(112)
+                                .padding([8, 18])
+                                .style(theme::primary)
+                                .on_press(Message::Permission(request.id, Approval::Allow)),
+                            request
+                                .rememberable
+                                .then(|| button("Always Allow This Action")
                                     .padding([8, 18])
                                     .style(theme::outlined)
-                                    .on_press(Message::Permission(request.id, Approval::Deny)),
-                                button("Allow")
-                                    .width(112)
-                                    .padding([8, 18])
-                                    .style(theme::primary)
-                                    .on_press(Message::Permission(request.id, Approval::Allow)),
-                                button("Always Allow This Action")
-                                    .padding([8, 18])
-                                    .style(theme::outlined)
-                                    .on_press_maybe(request.rememberable.then_some(
-                                        Message::Permission(request.id, Approval::Always)
-                                    )),
-                            ]
-                            .spacing(10),
+                                    .on_press(Message::Permission(request.id, Approval::Always))),
                         ]
-                        .spacing(12),
-                    )
-                    .padding([16, 20])
-                    .width(Length::Fill)
-                    .style(theme::panel),
-                );
+                        .spacing(10),
+                    ]
+                    .spacing(12),
+                )
+                .padding([16, 20])
+                .width(Length::Fill)
+                .style(theme::panel),
+            );
         } else if self.busy {
             let body: Element<'_, Message> = if self.live_markdown.items().is_empty() {
-                text("Agent is working…").color(t.muted).into()
+                text("Thinking…").color(t.muted).into()
             } else {
                 markdown::view(
                     self.live_markdown.items(),
@@ -592,21 +611,16 @@ impl App {
                 .style(theme::panel),
             );
         }
+        let session = self.session;
         let feed = scrollable(container(feed).center_x(Length::Fill))
+            .anchor_bottom()
+            .on_scroll(move |viewport| Message::ChatScrolled(session, viewport.absolute_offset().y))
             .id("chat-feed")
             .height(Length::Fill);
         let composer = self.composer();
-        let browser = (self.browser_session != qyroq_core::integrations::BrowserSession::Temporary)
-            .then(|| {
-                container(
-                    text(format!("Active browser: {}", self.browser_session.label())).size(12),
-                )
-                .center_x(Length::Fill)
-            });
         column![
             top,
             feed,
-            browser,
             container(composer).padding([14, 22]).center_x(Length::Fill)
         ]
         .height(Length::Fill)
@@ -641,10 +655,10 @@ impl App {
             .take(if center < 600. { 7 } else { 18 })
             .collect::<String>();
         let available = (center - 44.).min(760.) - 24.;
-        let compact_scale = ((available - 104.) / 310.).clamp(0., 1.);
-        let access_width = (90. * compact_scale).floor();
-        let choice_width = (110. * compact_scale).floor();
-        let toolbar = row![
+        let compact = available < 504.;
+        let access_width = 90.;
+        let choice_width = 110.;
+        let left_controls = row![
             icon_button(Icon::Attach, Message::Attach)
                 .padding(3)
                 .width(24)
@@ -692,7 +706,9 @@ impl App {
                 .height(24)
                 .style(theme::outlined)
                 .on_press(Message::PickProject),
-            Space::new().width(Length::Fill),
+        ]
+        .spacing(6);
+        let right_controls = row![
             crate::popover::model(
                 button(centered_dropdown(
                     if self.model.is_empty() {
@@ -722,6 +738,22 @@ impl App {
         ]
         .spacing(6)
         .align_y(alignment::Vertical::Center);
+        let toolbar: Element<'_, Message> = if compact {
+            column![
+                left_controls,
+                container(right_controls).align_right(Length::Fill)
+            ]
+            .spacing(6)
+            .into()
+        } else {
+            row![
+                left_controls,
+                Space::new().width(Length::Fill),
+                right_controls
+            ]
+            .spacing(6)
+            .into()
+        };
         let mut body = column![input].spacing(8);
         if !self.attachments.is_empty() {
             let mut files = row![].spacing(5);
@@ -1234,6 +1266,7 @@ impl App {
             Route::Plugins => "Plugins",
             Route::CloudSync => "Cloud Sync",
             Route::Browser => "Browser",
+            Route::Advanced => "Advanced Settings",
             _ => "Providers",
         };
         let mut content = column![text(title).size(24), rule::horizontal(1)]
@@ -1253,7 +1286,8 @@ impl App {
                         button("Clear saved approvals")
                             .style(theme::outlined)
                             .on_press(Message::ResetApprovals),
-                        text(&self.status).size(12)
+                        (!self.general_status.is_empty())
+                            .then(|| text(&self.general_status).size(12))
                     ]
                     .spacing(9),
                 );
@@ -1346,6 +1380,14 @@ impl App {
                 content = content
                     .push(column![text("Theme").size(13), choices].spacing(12))
                     .push(transparency_control);
+            }
+            Route::Advanced => {
+                content = content.push(column![
+                    widget::toggler(self.audit_left > 0).label("Red Team Mode").on_toggle(Message::RedTeam),
+                    text("Audit how your model responds to prompts for up to one hour. Each audited run is marked in its local journal.").size(13),
+                    (self.audit_left > 0).then(|| text(format!("Time remaining  {:02}:{:02}", self.audit_left / 60, self.audit_left % 60)).size(13)),
+                    (!self.general_status.is_empty()).then(|| text(&self.general_status).size(12)),
+                ].spacing(10));
             }
             Route::Mcp => content = content.push(self.server_settings(servers::Server::Mcp)),
             Route::Lsp => content = content.push(self.server_settings(servers::Server::Lsp)),

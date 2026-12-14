@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const CATALOG: &str = "file.list {path?}; file.read {path,start_line?:0,max_lines?:200}; file.search {path,query}; file.write {path,content}; file.patch {path,old,new}; terminal.run {argv:[program,args]}; git.status {}; git.diff {}; git.log {}; browser.navigate {url}; browser.click {selector}; browser.type {selector,text}; browser.text {selector?}; browser.screenshot {path}";
+pub const CATALOG: &str = "file.list {path?}; file.read {path,start_line?:0,max_lines?:200}; file.search {path,query}; file.write {path,content}; file.patch {path,old,new}; terminal.run {argv:[program,args]}; git.status {}; git.diff {}; git.log {}; browser.navigate {url}; browser.click {selector}; browser.type {selector,text}; browser.text {selector?}; browser.wait {selector}; browser.screenshot {path}";
 
 fn value<'a>(call: &'a Call, key: &str) -> Result<&'a str> {
     call.arguments

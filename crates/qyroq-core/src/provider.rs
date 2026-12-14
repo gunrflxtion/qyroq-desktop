@@ -178,6 +178,54 @@ pub(crate) async fn complete_with_images(
     transport(config, messages, system, None, effort, images).await
 }
 
+#[derive(Debug)]
+pub(crate) struct IncompleteReply(&'static str);
+
+impl std::fmt::Display for IncompleteReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for IncompleteReply {}
+
+async fn send_with_retry(request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+    for attempt in 0..=2 {
+        let response = request
+            .try_clone()
+            .ok_or("Cannot retry this request")?
+            .send()
+            .await;
+        if attempt < 2 {
+            let delay = match &response {
+                Err(error) if error.is_connect() => Some(1 << attempt),
+                Ok(response)
+                    if matches!(response.status().as_u16(), 408 | 429 | 500 | 502..=504) =>
+                {
+                    match response.headers().get(reqwest::header::RETRY_AFTER) {
+                        Some(header) => header.to_str().ok().and_then(|v| v.parse::<u64>().ok()),
+                        None => Some(2 << attempt),
+                    }
+                }
+                _ => None,
+            };
+            if let Some(seconds) = delay.filter(|&seconds| seconds <= 60) {
+                drop(response);
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                continue;
+            }
+        }
+        return response.map_err(|error| {
+            if error.is_timeout() {
+                "The provider request timed out.".into()
+            } else {
+                "Could not reach the provider. Check the endpoint and network.".into()
+            }
+        });
+    }
+    unreachable!()
+}
+
 async fn transport(
     config: Config,
     messages: Vec<Message>,
@@ -278,43 +326,16 @@ async fn transport(
     } else if config.provider == Provider::OpenAi {
         request = request.bearer_auth(config_key(&config).await?);
     }
-    let mut retries = 0;
     let mut response = loop {
         let request = request
             .try_clone()
             .ok_or("Could not copy the provider request for retry")?;
-        let mut response = request.json(&payload).send().await.map_err(|err| {
-            if err.is_timeout() {
-                "The provider timed out. Try sending the request again."
-            } else {
-                "Could not reach the provider. Check the endpoint, network, and model service."
-            }
-        })?;
+        let mut response = send_with_retry(request.json(&payload)).await?;
         let status = response.status();
         if status.is_success() {
             break response;
         }
         if status.as_u16() == 429 {
-            let retry_after = response.headers().get(reqwest::header::RETRY_AFTER);
-            let seconds = match retry_after {
-                Some(value) => value
-                    .to_str()
-                    .ok()
-                    .and_then(|value| value.parse::<u64>().ok()),
-                None => Some(2_u64 << retries),
-            };
-            if retries < 2
-                && let Some(seconds) = seconds.filter(|&seconds| seconds <= 60)
-            {
-                retries += 1;
-                if let Some(events) = &events {
-                    let _ = events.send(crate::agent::Event::Progress(format!(
-                        "Provider rate limit reached. Retrying in {seconds} seconds."
-                    )));
-                }
-                tokio::time::sleep(Duration::from_secs(seconds)).await;
-                continue;
-            }
             return Err("HTTP 429: The provider rate limit or quota was reached. Check your account quota and wait before retrying.".into());
         }
         if matches!(status.as_u16(), 400 | 422) && payload.get("reasoning_effort").is_some() {
@@ -365,11 +386,9 @@ async fn transport(
     let mut event_data = String::new();
     let mut total = 0;
     let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| "Could not read the provider response")?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|_| {
+        IncompleteReply("The provider connection closed before the answer was complete.")
+    })? {
         total += chunk.len();
         if total > 1024 * 1024 {
             return Err("The response exceeds the 1 MiB limit".into());
@@ -428,8 +447,13 @@ async fn transport(
             metered: state.input.is_some() && state.output.is_some(),
         });
     }
-    let value: Value =
-        serde_json::from_slice(&bytes).map_err(|_| "The provider did not return valid JSON")?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|error| -> crate::Error {
+        if error.is_eof() {
+            IncompleteReply("The provider response ended before the JSON was complete.").into()
+        } else {
+            "The provider did not return valid JSON".into()
+        }
+    })?;
     if config.provider == Provider::Anthropic || config.provider == Provider::Gemini {
         let (content, _input, _output) = if config.provider == Provider::Anthropic {
             (
@@ -557,11 +581,7 @@ impl StreamState {
                 value.pointer("/usageMetadata/candidatesTokenCount"),
             ),
             _ => (
-                value
-                    .pointer("/choices/0/delta/content")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
+                answer_text(value.pointer("/choices/0/delta/content")),
                 value.pointer("/usage/prompt_tokens"),
                 value.pointer("/usage/completion_tokens"),
             ),
@@ -648,31 +668,48 @@ fn usage_counts(value: &Value, provider: Provider) -> (Option<u64>, Option<u64>)
     }
 }
 
+fn answer_text(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter(|part| matches!(part["type"].as_str(), Some("text" | "output_text")))
+            .filter_map(|part| part["text"].as_str())
+            .collect(),
+        _ => String::new(),
+    }
+}
+
 fn parse_reply(value: &Value, ollama: bool) -> Result<Reply> {
-    let content = if ollama {
+    let content = answer_text(if ollama {
         value.pointer("/message/content")
     } else {
         value.pointer("/choices/0/message/content")
-    }
-    .and_then(Value::as_str)
-    .filter(|s| !s.trim().is_empty());
-    let content = match content {
-        Some(content) => content,
-        None => {
-            // A reasoning model can exhaust its output budget before emitting text.
-            let length_cutoff = !ollama
-                && value
-                    .pointer("/choices/0/finish_reason")
-                    .and_then(Value::as_str)
-                    == Some("length");
-            return Err(if length_cutoff {
-                "The model used its output limit on reasoning. Select Max or request a shorter response."
-            } else {
-                "The provider returned no text"
-            }
-            .into());
+    });
+    if content.trim().is_empty() {
+        // A reasoning model can exhaust its output budget before emitting text.
+        let length_cutoff = !ollama
+            && value
+                .pointer("/choices/0/finish_reason")
+                .and_then(Value::as_str)
+                == Some("length");
+        if length_cutoff {
+            return Err("The model used its output limit on reasoning. Select Max or request a shorter response.".into());
         }
-    };
+        if matches!(
+            value
+                .pointer("/choices/0/finish_reason")
+                .and_then(Value::as_str),
+            None | Some("stop")
+        ) && value
+            .pointer("/choices/0/message")
+            .is_some_and(|m| m.is_object() && m["refusal"].is_null() && m["tool_calls"].is_null())
+            || ollama && value["done"] == true && value["message"].is_object()
+        {
+            return Err(IncompleteReply("The provider returned an empty answer.").into());
+        }
+        return Err("The provider returned no text".into());
+    }
     let input = if ollama {
         value.get("prompt_eval_count")
     } else {
@@ -729,7 +766,7 @@ async fn model_list(config: Config, key: Option<String>) -> Result<Vec<String>> 
             _ => request.bearer_auth(key),
         };
     }
-    let response = request.send().await?;
+    let response = send_with_retry(request).await?;
     let status = response.status();
     if !status.is_success() {
         return Err(format!("Connection failed: HTTP {status}").into());
@@ -902,6 +939,14 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("used its output limit"), "{err}");
         assert!(parse_reply(&json!({"error":"missing model"}), false).is_err());
+    }
+
+    #[test]
+    fn reads_visible_content_parts() {
+        let parts = json!([{"type":"text","text":"First "},{"type":"reasoning","text":"hidden"},{"type":"output_text","text":"second"}]);
+        let reply =
+            parse_reply(&json!({"choices":[{"message":{"content":parts}}]}), false).unwrap();
+        assert_eq!(reply.content, "First second");
     }
 
     #[test]

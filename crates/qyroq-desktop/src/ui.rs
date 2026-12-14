@@ -45,6 +45,7 @@ pub enum Route {
     Plugins,
     CloudSync,
     Browser,
+    Advanced,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Service {
@@ -147,6 +148,8 @@ pub enum ProviderField {
 #[derive(Debug, Clone)]
 pub enum Message {
     Route(Route),
+    ChatScrolled(i64, f32),
+    LatestMessage,
     Browser(browser::Action),
     Left,
     Right,
@@ -194,6 +197,7 @@ pub enum Message {
     HybridSetup(Result<HybridState, String>),
     Permission(i64, qyroq_core::agent::Approval),
     ResetApprovals,
+    RedTeam(bool),
     EditProvider(u64),
     DeleteProvider(u64),
     RemoveEndpoint(usize),
@@ -266,11 +270,15 @@ struct Bubble {
     raw: String,
     reasoning: String,
     expanded: bool,
+    formatted: Option<markdown::Content>,
+    selecting: bool,
 }
 impl Bubble {
     fn new(message: ChatMessage) -> Self {
         let (reasoning, content) = split_reasoning(&message.content);
         Self {
+            formatted: (message.role == "assistant").then(|| markdown::Content::parse(content)),
+            selecting: false,
             role: message.role,
             editor: text_editor::Content::with_text(content),
             raw: content.to_owned(),
@@ -303,6 +311,7 @@ pub struct App {
     agent_click_at: Option<(i64, std::time::Instant)>,
     agent_click_count: u8,
     bubbles: Vec<Bubble>,
+    chat_scroll: f32,
     editor: text_editor::Content,
     editor_menu: bool,
     route: Route,
@@ -363,10 +372,13 @@ pub struct App {
     saving: bool,
     testing: bool,
     request_id: u64,
-    connected: bool,
+    connected: Option<bool>,
+    general_status: String,
+    red_team: qyroq_core::red_team::RedTeam,
+    audit_left: i64,
     status: String,
     goal: String,
-    actions: Vec<String>,
+    workspace_edited: bool,
     live_markdown: markdown::Content,
     events: Option<mpsc::Receiver<qyroq_core::agent::Event>>,
     cancel: Option<tokio::sync::watch::Sender<bool>>,
@@ -466,7 +478,21 @@ impl App {
         let lsp = server_settings(servers::Server::Lsp)?;
         let plugin_editor = text_editor::Content::with_text(&store.setting("plugins:local", "[]")?);
         let sync_repo = store.setting("sync:repo", "")?;
+        let browser_session = match store.setting("browser:session", "")?.as_str() {
+            "temporary" => qyroq_core::integrations::BrowserSession::Temporary,
+            "chrome" => qyroq_core::integrations::BrowserSession::Chrome,
+            value => value
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port >= 1024)
+                .map(qyroq_core::integrations::BrowserSession::Firefox)
+                .unwrap_or_else(qyroq_core::integrations::BrowserSession::preferred),
+        };
+        let red_team = qyroq_core::red_team::RedTeam::load(&store)?;
         let mut app = Self {
+            red_team,
+            audit_left: red_team.seconds_left(),
+            browser_session,
             store,
             database,
             session,
@@ -482,11 +508,14 @@ impl App {
             agent_click_at: None,
             agent_click_count: 0,
             bubbles,
+            chat_scroll: 0.,
             editor: text_editor::Content::new(),
             editor_menu: false,
             route: Route::Chat,
-            browser_session: Default::default(),
-            browser_port: "9223".into(),
+            browser_port: match browser_session {
+                qyroq_core::integrations::BrowserSession::Firefox(port) => port.to_string(),
+                _ => "9223".into(),
+            },
             browser_status: String::new(),
             left,
             right,
@@ -542,10 +571,11 @@ impl App {
             saving: false,
             testing: false,
             request_id: 0,
-            connected: false,
+            connected: None,
+            general_status: String::new(),
             status: "Ready".into(),
             goal: String::new(),
-            actions: vec![],
+            workspace_edited: false,
             live_markdown: markdown::Content::new(),
             events: None,
             cancel: None,
@@ -556,7 +586,7 @@ impl App {
             painted: false,
             backdrop: String::new(),
         };
-        app.reload()?;
+        app.load_chat()?;
         app.load_profiles()?;
         if let Some(profile_id) = app
             .agents
@@ -570,6 +600,12 @@ impl App {
         app.refresh_choices()?;
         Ok(app)
     }
+    fn load_chat(&mut self) -> qyroq_core::Result<()> {
+        self.chat_scroll = 0.;
+        self.status = self.store.chat_status(self.session)?;
+        self.reload()
+    }
+
     fn reload(&mut self) -> qyroq_core::Result<()> {
         let messages = self.store.messages(self.session)?;
         self.goal = messages
@@ -580,9 +616,9 @@ impl App {
             .unwrap_or_default();
         self.bubbles = messages.into_iter().map(Bubble::new).collect();
         self.run = self.store.last_run(self.session)?;
-        self.actions = self
+        self.workspace_edited = self
             .run
-            .map(|run| self.store.recent_actions(run, 16))
+            .map(|run| self.store.run_edited_workspace(run))
             .transpose()?
             .unwrap_or_default();
         self.store
@@ -684,6 +720,9 @@ impl App {
             subscriptions.push(iced::time::every(Duration::from_millis(30)).map(|_| Message::Tick));
         }
 
+        if !self.busy && self.route == Route::Advanced && self.audit_left > 0 {
+            subscriptions.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick));
+        }
         if let Some(terminal) = &self.terminal
             && matches!(self.workspace_panel, WorkspacePanel::Terminal)
         {
@@ -833,6 +872,31 @@ mod tests {
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn model_failure_stays_in_its_chat() {
+        let path = std::env::temp_dir().join(format!("qyroq-chat-status-{}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        let database = path.join("state.db");
+        let store = Store::open(&database).unwrap();
+        let first = store.create_session().unwrap();
+        store
+            .set_setting("current_session", &first.to_string())
+            .unwrap();
+        let run = store.begin_run(first, "test").unwrap();
+        store.fail_run(run, false, "Model unavailable").unwrap();
+        let mut app = App::new(store, database, Instant::now()).unwrap();
+        assert_eq!(app.status, "Model unavailable");
+        let _ = app.update(Message::NewAgent);
+        let second = app.session;
+        assert_eq!(app.status, "Ready");
+        let _ = app.update(Message::SelectAgent(first));
+        assert_eq!(app.status, "Model unavailable");
+        let _ = app.update(Message::SelectAgent(second));
+        assert_eq!(app.status, "Ready");
+        drop(app);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
     #[test]
     fn agents_can_be_renamed_and_keep_their_own_provider() {
         let root = std::env::temp_dir().join(format!(

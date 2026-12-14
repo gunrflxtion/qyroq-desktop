@@ -57,9 +57,11 @@ class Model(http.server.BaseHTTPRequestHandler):
                     if m["role"] == "user" and not m["content"].startswith("TOOL RESULT"))
         searching = goal == "Search Telegram for fixture phrase."
         if searching and not results:
+            answer = ("desktop.inspect", {"app": app})
+        elif searching and len(results) == 1:
             answer = ("desktop.search", {"app": "Telegram", "query": "fixture phrase"})
         elif searching:
-            assert json.loads(results[0])["matches"][0]["name"] == "Match for fixture phrase", results
+            assert json.loads(results[-1])["matches"][0]["name"] == "Match for fixture phrase", results
             answer = None
         elif len(results) == 0:
             answer = ("desktop.apps", {})
@@ -154,20 +156,20 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model) as server, Desktop
         app.click(500, 747)
         app.type("Search Telegram for fixture phrase.")
         app.key("Return")
-        wait_for(lambda: sql("SELECT state FROM actions WHERE tool='desktop.search'") == [("pending",)])
+        wait_for(lambda: sql("SELECT state FROM actions WHERE tool='desktop.inspect'") == [("pending",)])
         app.approve_action()
         wait_for(lambda: sql("SELECT state FROM runs ORDER BY id") == [("completed",)] * 3)
         app.click(500, 747)
         app.type("Read the fixture draft and send the approved replacement.")
         app.key("Return")
         for name in ("desktop.inspect", "desktop.type", "desktop.activate"):
-            wait_for(lambda: sql("SELECT state FROM actions WHERE tool=?", (name,)) == [("pending",)])
+            wait_for(lambda: sql("SELECT state FROM actions WHERE tool=? AND run_id=(SELECT max(id) FROM runs)", (name,)) == [("pending",)])
             time.sleep(.22)
             assert not (app.path / "sent").exists()
             if name == "desktop.type":
                 assert not (app.path / "draft").exists()
             app.approve_action()
-            wait_for(lambda: sql("SELECT state FROM actions WHERE tool=?", (name,)) == [("completed",)])
+            wait_for(lambda: sql("SELECT state FROM actions WHERE tool=? AND run_id=(SELECT max(id) FROM runs)", (name,)) == [("completed",)])
         assert (app.path / "sent").read_text() == "Approved fixture draft"
         wait_for(lambda: sql("SELECT state FROM runs ORDER BY id") == [("completed",)] * 4)
         assert sql("SELECT output FROM actions WHERE tool='desktop.read'") == [

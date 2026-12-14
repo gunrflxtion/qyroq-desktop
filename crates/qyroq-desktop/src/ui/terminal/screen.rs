@@ -275,7 +275,7 @@ impl Widget<Message, Theme, Renderer> for Surface<'_> {
         &self,
         tree: &Tree,
         renderer: &mut Renderer,
-        _: &Theme,
+        theme: &Theme,
         _: &renderer::Style,
         layout: Layout<'_>,
         _: mouse::Cursor,
@@ -287,10 +287,16 @@ impl Widget<Message, Theme, Renderer> for Surface<'_> {
         };
         let origin = Point::new(bounds.x + PADDING, bounds.y + PADDING);
         let focused = tree.state.downcast_ref::<State>().focused;
-        let (cells, bg) = {
+        let dark = theme.extended_palette().is_dark;
+        let tokens = crate::theme::ThemeTokens::new(dark);
+        let (cells, bg, surface) = {
             let term = self.terminal.grid.lock();
             let content = term.renderable_content();
-            let bg = color(AnsiColor::Named(NamedColor::Background), content.colors);
+            let bg = color(
+                AnsiColor::Named(NamedColor::Background),
+                content.colors,
+                dark,
+            );
             let cursor = content.cursor.point;
             let cells = content
                 .display_iter
@@ -302,22 +308,24 @@ impl Widget<Message, Theme, Renderer> for Surface<'_> {
                         && content.display_offset == 0
                         && !self.terminal.exited();
                     let flags = entry.cell.flags;
-                    let fg = color(entry.cell.fg, content.colors);
-                    let cell_bg = color(entry.cell.bg, content.colors);
+                    let fg = color(entry.cell.fg, content.colors, dark);
+                    let cell_bg = color(entry.cell.bg, content.colors, dark);
                     let (mut fg, mut cell_bg) = if flags.contains(Flags::INVERSE) {
                         (cell_bg, fg)
                     } else {
                         (fg, cell_bg)
                     };
                     if selected {
-                        cell_bg = Color::from_rgb8(43, 76, 125);
+                        cell_bg = tokens.accent;
+                        fg = Color::WHITE;
                     }
                     let cursor_shape = if is_cursor && focused {
                         content.cursor.shape
                     } else {
                         CursorShape::Hidden
                     };
-                    let cursor_color = color(AnsiColor::Named(NamedColor::Cursor), content.colors);
+                    let cursor_color =
+                        color(AnsiColor::Named(NamedColor::Cursor), content.colors, dark);
                     if cursor_shape == CursorShape::Block {
                         fg = bg;
                         cell_bg = cursor_color;
@@ -330,18 +338,35 @@ impl Widget<Message, Theme, Renderer> for Surface<'_> {
                         flags,
                         fg,
                         bg: cell_bg,
+                        explicit_bg: entry.cell.bg != AnsiColor::Named(NamedColor::Background),
                         cursor: cursor_shape,
                         cursor_color,
                     }
                 })
                 .collect::<Vec<_>>();
-            (cells, bg)
+            let surface = if content.colors[NamedColor::Background].is_some() {
+                bg
+            } else {
+                tokens.card
+            };
+            (cells, bg, surface)
         };
         renderer.with_layer(clip, |renderer| {
-            quad(renderer, bounds, bg);
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds,
+                    border: iced::Border {
+                        color: tokens.border,
+                        width: 1.,
+                        radius: 10.into(),
+                    },
+                    ..Default::default()
+                },
+                surface,
+            );
             for cell in &cells {
                 let rect = cell.bounds(origin);
-                if cell.bg != bg {
+                if cell.bg != bg || cell.explicit_bg {
                     quad(renderer, rect, cell.bg);
                 }
                 match cell.cursor {
@@ -459,6 +484,7 @@ struct PaintCell {
     flags: Flags,
     fg: Color,
     bg: Color,
+    explicit_bg: bool,
     cursor: CursorShape,
     cursor_color: Color,
 }
@@ -497,12 +523,12 @@ fn quad(renderer: &mut Renderer, bounds: Rectangle, color: Color) {
     );
 }
 
-fn color(value: AnsiColor, colors: &Colors) -> Color {
+fn color(value: AnsiColor, colors: &Colors, dark: bool) -> Color {
     let rgb = match value {
         AnsiColor::Spec(rgb) => rgb,
-        AnsiColor::Named(color) => colors[color].unwrap_or_else(|| palette(color as usize)),
+        AnsiColor::Named(color) => colors[color].unwrap_or_else(|| palette(color as usize, dark)),
         AnsiColor::Indexed(index) => {
-            colors[index as usize].unwrap_or_else(|| palette(index as usize))
+            colors[index as usize].unwrap_or_else(|| palette(index as usize, dark))
         }
     };
     Color::from_rgb8(rgb.r, rgb.g, rgb.b)

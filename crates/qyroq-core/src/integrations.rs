@@ -18,6 +18,37 @@ use tokio_tungstenite::{
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 
+#[derive(Debug)]
+pub(crate) struct CertificateBlocked;
+
+impl std::fmt::Display for CertificateBlocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The browser blocked this page because its TLS certificate could not be verified. For an open-ended search, use another trusted HTTPS source. If the task requires this site, report the certificate error. Do not bypass the warning.")
+    }
+}
+
+impl std::error::Error for CertificateBlocked {}
+
+fn navigation_error(code: &str) -> crate::Error {
+    if code.starts_with("net::ERR_CERT_") || code == "insecure certificate" {
+        return CertificateBlocked.into();
+    }
+    format!("Navigation failed: {code}").into()
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+
+    #[test]
+    fn certificate_rejections_are_distinct_from_uncertain_failures() {
+        for code in ["net::ERR_CERT_COMMON_NAME_INVALID", "insecure certificate"] {
+            assert!(navigation_error(code).is::<CertificateBlocked>());
+        }
+        assert!(!navigation_error("net::ERR_ABORTED").is::<CertificateBlocked>());
+    }
+}
+
 struct Rpc {
     _process: Process,
     input: ChildStdin,
@@ -530,6 +561,11 @@ impl Browser {
                 if let Message::Text(text) = message {
                     let value: Value = serde_json::from_str(&text)?;
                     if value.get("id") == Some(&json!(id)) {
+                        if method == "browsingContext.navigate"
+                            && value["error"].as_str() == Some("insecure certificate")
+                        {
+                            return Err(CertificateBlocked.into());
+                        }
                         if value.get("error").is_some() {
                             return Err::<_, crate::Error>(
                                 format!("Browser request {method} failed: {}", value["error"])
@@ -651,8 +687,8 @@ impl Browser {
                     let result = self
                         .call("Page.navigate", json!({"url":url.as_str()}))
                         .await?;
-                    if let Some(error) = result.get("errorText") {
-                        return Err(format!("Navigation failed: {error}").into());
+                    if let Some(error) = result["errorText"].as_str() {
+                        return Err(navigation_error(error));
                     }
                     for _ in 0..50 {
                         if self.evaluate("document.readyState").await? == "complete" {
@@ -665,6 +701,18 @@ impl Browser {
                     .evaluate("JSON.stringify({origin:location.origin,title:document.title.slice(0,160)})")
                     .await?;
                 Ok(format!("Opened page: {page}"))
+            }
+            "browser.wait" => {
+                self.ensure_web_page().await?;
+                let selector = serde_json::to_string(&arg("selector")?)?;
+                let expression = format!("Boolean(document.querySelector({selector}))");
+                for _ in 0..40 {
+                    if self.evaluate(&expression).await? == true {
+                        return Ok("Page element found.".into());
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                Err("Timed out waiting for the page element.".into())
             }
             "browser.text" => {
                 self.ensure_web_page().await?;
