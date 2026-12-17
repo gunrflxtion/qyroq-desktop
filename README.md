@@ -5,7 +5,7 @@
 [linux.zip](dist/linux.zip) · [window.zip](dist/window.zip) · [SHA-256](dist/SHA256SUMS) ·
 [Build and test report](docs/BUILD-1.100.1.md)
 
-Select **Download raw file**. For Debian or Ubuntu x64, extract linux.zip and install the included .deb package. Close Qyroq before upgrading to 0.3.33-2, then launch it again.
+Select **Download raw file**. For Debian or Ubuntu x64, extract linux.zip and install the included .deb package. Close Qyroq before upgrading to 0.3.33-3, then launch it again.
 
 ## Windows 10 and 11 x64 · Preview
 
@@ -66,7 +66,7 @@ The Settings icon uses the supplied [Icons8 asset](https://icons8.com).
 Expand the right sidebar using the panel icon in the upper-right corner. Select an agent and choose a tool. Review, Terminal, Open File, Agent Setting and Browser open above the composer. Use Chat to return to the conversation.
 
 - **Agent Setting** opens the selected agent’s Skills, Memory, Soul, Identity, User and Agents files.
-- **Browser** opens the central preview. Enter a URL and press Enter. Use the navigation buttons to go back, forward or reload.
+- **Browser** opens the central preview. Enter a URL and press Enter. Use the navigation buttons to go back, forward or reload. In a private session, click, drag or scroll over the page. Dragging applies on release. Wait for an agent to finish before interacting with its temporary page. Imported sessions stay in the external browser.
 - **Settings → Browser** controls the session for the selected agent. Use **Private session** for temporary browsing, **Qyroq profile** for persistent sign-in, or **Current tab** to read a page explicitly shared with the [Qyroq Tab extension](browser-extension/README.md).
 
 Pages read by an agent may be sent to the configured model provider. Only share content you are authorized to disclose.
@@ -125,10 +125,9 @@ timeouts of 120, 600, and 1,800 seconds respectively.
 
 The agent can list, read, search, write, and patch files, run terminal commands,
 inspect Git, and control Chrome or Chromium through CDP. The desktop browser
-starts minimized in a temporary profile. Chat renders Markdown and code
+runs headlessly in a temporary profile. Chat renders Markdown and code
 natively. Reasoning appears when the provider sends a `<think>` block.
-**View Diff** and **Run Integration Tests** appear with applicable action
-journals.
+Open Review to inspect workspace changes.
 
 The paperclip accepts UTF-8 text and PNG, JPEG, or WebP images. Use a
 vision-capable model for images. A message accepts up to eight attachments,

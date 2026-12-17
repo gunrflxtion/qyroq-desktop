@@ -98,6 +98,11 @@ pub enum Action {
     UseFirefox,
     Checked(i64, BrowserSession, Result<(), String>),
     Read(String),
+    Move(f32, f32),
+    Press,
+    Leave,
+    Gesture(Option<(f32, f32)>),
+    Updated(i64, u64, Result<(String, Preview), String>),
     Page(i64, u64, Preview),
     Close,
 }
@@ -113,8 +118,16 @@ pub(super) struct Tab {
     index: usize,
     bookmarks: Vec<String>,
     engine: Engine,
+    cursor: Option<(f32, f32)>,
+    pressed: Option<(f32, f32)>,
+    pending: Option<(f32, f32)>,
 }
 impl Tab {
+    pub(super) fn adopt(&mut self, browser: Browser, url: String) {
+        *self = Self::default();
+        self.engine = std::sync::Arc::new(tokio::sync::Mutex::new(Some(browser)));
+        self.visit(url);
+    }
     fn visit(&mut self, url: String) {
         if self.history.get(self.index) != Some(&url) {
             self.history.truncate(self.index + 1);
@@ -257,15 +270,34 @@ impl App {
             && *id == self.session
         {
             if let Some(image) = &page.image {
+                let interactive = !web.agent && self.browser_session == BrowserSession::Temporary;
                 frame = Some(iced::widget::responsive(move |size| {
                     let w = size.width.round().max(1.) as u32;
                     let h = size.height.round().max(1.) as u32;
                     let source = format!(
                         r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="{w}" height="{h}"><image preserveAspectRatio="none" width="{w}" height="{h}" xlink:href="data:image/jpeg;base64,{image}"/></svg>"#
                     );
-                    svg(iced::widget::svg::Handle::from_memory(source.into_bytes()))
+                    let picture = svg(iced::widget::svg::Handle::from_memory(source.into_bytes()))
                         .width(Length::Fill)
-                        .height(Length::Fill)
+                        .height(Length::Fill);
+                    if !interactive {
+                        return picture.into();
+                    }
+                    iced::widget::mouse_area(picture)
+                        .on_move(move |p| {
+                            Message::Browser(Action::Move(p.x / size.width, p.y / size.height))
+                        })
+                        .on_exit(Message::Browser(Action::Leave))
+                        .on_press(Message::Browser(Action::Press))
+                        .on_release(Message::Browser(Action::Gesture(None)))
+                        .on_scroll(|delta| {
+                            use iced::mouse::ScrollDelta;
+                            let d = match delta {
+                                ScrollDelta::Lines { x, y } => (-x * 80., -y * 80.),
+                                ScrollDelta::Pixels { x, y } => (-x, -y),
+                            };
+                            Message::Browser(Action::Gesture(Some(d)))
+                        })
                         .into()
                 }));
             }
@@ -541,6 +573,81 @@ impl App {
         let id = self.session;
         let available = self.tasks.is_empty() && !self.browser_connecting && !self.page_loading;
         match action {
+            Action::Move(x, y) => self.web.cursor = Some((x, y)),
+            Action::Leave => {
+                self.web.cursor = None;
+                self.web.pressed = None;
+            }
+            Action::Press if available => self.web.pressed = self.web.cursor,
+            Action::Gesture(wheel)
+                if !self.web.agent
+                    && self.tasks.is_empty()
+                    && !self.browser_connecting
+                    && self.browser_session == BrowserSession::Temporary =>
+            {
+                let Some(end) = self.web.cursor else {
+                    return Task::none();
+                };
+                if self.page_loading {
+                    if let Some((dx, dy)) = wheel {
+                        let (x, y) = self.web.pending.unwrap_or_default();
+                        self.web.pending = Some((x + dx, y + dy));
+                    }
+                    return Task::none();
+                }
+                let start = if wheel.is_some() {
+                    end
+                } else if let Some(p) = self.web.pressed.take() {
+                    p
+                } else {
+                    return Task::none();
+                };
+                let engine = self.web.engine.clone();
+                self.page_loading = true;
+                self.page_request += 1;
+                let request = self.page_request;
+                return Task::perform(
+                    async move {
+                        let action = async {
+                            let mut guard = engine.lock().await;
+                            let browser = guard.as_mut().ok_or("Reopen the page to interact.")?;
+                            let url = browser.preview_input(start, end, wheel).await?;
+                            let image = browser.preview_jpeg().await.ok_or(
+                                "Page preview unavailable. Check the page before continuing.",
+                            )?;
+                            let mut page = Preview::new(url.clone(), Some(image));
+                            page.links = browser.page_links().await;
+                            Ok::<_, qyroq_core::Error>((url, page))
+                        };
+                        tokio::time::timeout(Duration::from_secs(8), action)
+                            .await
+                            .map_err(|_| "Page timed out. Check before retrying.".to_string())?
+                            .map_err(|e| e.to_string())
+                    },
+                    move |result| Message::Browser(Action::Updated(id, request, result)),
+                );
+            }
+            Action::Updated(owner, request, result)
+                if owner == id && request == self.page_request =>
+            {
+                self.page_loading = false;
+                let pending = self.web.pending.take();
+                match result {
+                    Ok((url, page)) if !self.web.agent => {
+                        if self.web.history.get(self.web.index) != Some(&url) {
+                            self.web.visit(url);
+                        }
+                        self.browser_preview = Some((id, page));
+                        if pending.is_some() {
+                            return self.update_browser(Action::Gesture(pending));
+                        }
+                    }
+                    Err(error) if !self.web.agent => {
+                        self.browser_preview = Some((id, Preview::new(error, None)))
+                    }
+                    _ => {}
+                }
+            }
             Action::Pair if available => {
                 self.browser_connecting = true;
                 self.browser_status = "Click Qyroq Tab in your browser within 60 seconds.".into();
@@ -747,6 +854,7 @@ impl App {
                 }
             }
             Action::Close => {
+                self.page_loading = false;
                 self.tabs.retain(|t| *t != super::ToolTab::Browser);
                 self.web = Tab::default();
                 self.browser_preview = None;

@@ -573,7 +573,7 @@ fn headless_inner(id: i64, scheduled: bool) -> Result<()> {
                 Event::Permission { response, .. } => {
                     let _ = response.send(crate::agent::Approval::Deny);
                 }
-                Event::BrowserPreview(..) | Event::Finished(_) => {}
+                Event::BrowserReady(..) | Event::BrowserPreview(..) | Event::Finished(_) => {}
             }
         }
     });

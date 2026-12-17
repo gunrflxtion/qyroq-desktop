@@ -416,6 +416,9 @@ enum BrowserProtocol {
 }
 
 pub struct Browser {
+    preview_endpoint: Option<String>,
+    launcher: Option<std::sync::mpsc::Sender<()>>,
+    reattach: bool,
     _temporary: Option<(Process, Option<Profile>, Option<std::fs::File>)>,
     socket: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
     protocol: BrowserProtocol,
@@ -428,6 +431,86 @@ impl Drop for Profile {
     }
 }
 impl Browser {
+    // A desktop task runs on its own Tokio reactor. Reconnect only to the same
+    // owned temporary target after the worker exits, without reloading the page.
+    pub(crate) async fn handoff(&mut self) -> Option<(String, String)> {
+        self.preview_endpoint.as_ref()?;
+        let location = self.evaluate("location.href").await.ok()?;
+        let url = Self::web_url(location.as_str()?).ok()?;
+        let image = self.preview_jpeg().await?;
+        self.reattach = true;
+        Some((url.to_string(), image))
+    }
+
+    /// A pointer gesture from the local preview, in normalized frame coordinates.
+    /// This is deliberately not exposed as a model tool.
+    pub async fn preview_input(
+        &mut self,
+        start: (f32, f32),
+        end: (f32, f32),
+        wheel: Option<(f32, f32)>,
+    ) -> Result<String> {
+        if self._temporary.is_none()
+            || ![start.0, start.1, end.0, end.1]
+                .iter()
+                .all(|v| (0.0..=1.0).contains(v))
+        {
+            return Err("Inactive preview or invalid coordinates".into());
+        }
+        self.resume_preview().await?;
+        let metrics = self
+            .evaluate("[innerWidth,innerHeight,location.href]")
+            .await?;
+        Self::web_url(metrics[2].as_str().unwrap_or_default())?;
+        let (w, h) = (
+            metrics[0].as_f64().ok_or("Missing width")?,
+            metrics[1].as_f64().ok_or("Missing height")?,
+        );
+        let point = |(x, y): (f32, f32)| ((x as f64 * w).min(w - 1.), (y as f64 * h).min(h - 1.));
+        let (x, y) = point(start);
+        let method = "Input.dispatchMouseEvent";
+        if let Some((dx, dy)) = wheel {
+            if !dx.is_finite() || !dy.is_finite() {
+                return Err("Invalid scroll".into());
+            }
+            self.call(method,json!({"type":"mouseWheel","x":x,"y":y,"deltaX":dx.clamp(-2400.,2400.),"deltaY":dy.clamp(-2400.,2400.)})).await?;
+        } else {
+            let (a, b) = point(end);
+            self.call(method, json!({"type":"mouseMoved","x":x,"y":y}))
+                .await?;
+            self.call(method,json!({"type":"mousePressed","x":x,"y":y,"button":"left","buttons":1,"clickCount":1})).await?;
+            let mut movement = Ok(());
+            if (x - a).hypot(y - b) > 3. {
+                for i in 1..=6 {
+                    let t = i as f64 / 6.;
+                    movement=self.call(method,json!({"type":"mouseMoved","x":x+(a-x)*t,"y":y+(b-y)*t,"button":"left","buttons":1})).await.map(|_|());
+                    if movement.is_err() {
+                        break;
+                    }
+                }
+            }
+            self.call(method,json!({"type":"mouseReleased","x":a,"y":b,"button":"left","buttons":0,"clickCount":1})).await?;
+            movement?;
+        }
+        tokio::time::sleep(Duration::from_millis(if wheel.is_some() {
+            65
+        } else {
+            250
+        }))
+        .await;
+        let url = self.evaluate("location.href").await?;
+        Ok(Self::web_url(url.as_str().unwrap_or_default())?.to_string())
+    }
+
+    async fn resume_preview(&mut self) -> Result<()> {
+        if self.reattach {
+            let ws = self.preview_endpoint.as_deref().ok_or("Preview closed")?;
+            let connection = Self::connect(ws, BrowserProtocol::Chrome { session: None }).await?;
+            self.socket = connection.socket;
+            self.reattach = false;
+        }
+        Ok(())
+    }
     /// Local display only. Never capture an imported session for automatic previews.
     pub async fn preview_jpeg(&mut self) -> Option<String> {
         self._temporary.as_ref()?;
@@ -472,6 +555,7 @@ impl Browser {
         Ok(url)
     }
     pub async fn fit_viewport(&mut self, width: u32, height: u32) -> Result<()> {
+        self.resume_preview().await?;
         if self._temporary.is_some() {
             self.call("Emulation.setDeviceMetricsOverride",json!({"width":width.clamp(320,2400),"height":height.clamp(200,1600),"deviceScaleFactor":1,"mobile":false})).await?;
         }
@@ -594,7 +678,25 @@ impl Browser {
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &directory);
         command.args(["--headless=new", "--window-size=1024,720"]);
-        let process = sandbox::spawn(command)?;
+        // Linux delivers PDEATHSIG when the *launching thread* exits.
+        // Keep that thread alive only as long as its browser, including after
+        // the task worker hands the page to the UI. Retain sandbox cleanup.
+        let (launcher, lifetime) = std::sync::mpsc::channel();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::Builder::new()
+            .name("qyroq-browser".into())
+            .spawn(move || {
+                let process = {
+                    let _entered = runtime.enter();
+                    sandbox::spawn(command)
+                };
+                drop(runtime);
+                if tx.send(process).is_ok() {
+                    let _ = lifetime.recv();
+                }
+            })?;
+        let process = rx.await??;
         let port = tokio::time::timeout(Duration::from_secs(12), async {
             loop {
                 if let Ok(contents) =
@@ -624,7 +726,11 @@ impl Browser {
             .and_then(|p| p["webSocketDebuggerUrl"].as_str())
             .ok_or("No browser target is available")?;
         let mut browser = Self::connect(ws, BrowserProtocol::Chrome { session: None }).await?;
+        if !persistent {
+            browser.preview_endpoint = Some(ws.to_owned());
+        }
         browser._temporary = Some((process, profile, guard));
+        browser.launcher = Some(launcher);
         Ok(browser)
     }
     async fn connect(ws: &str, protocol: BrowserProtocol) -> Result<Self> {
@@ -638,6 +744,9 @@ impl Browser {
         .await
         .map_err(|_| "Browser connection timed out")??;
         Ok(Self {
+            preview_endpoint: None,
+            launcher: None,
+            reattach: false,
             _temporary: None,
             socket,
             protocol,
@@ -1047,5 +1156,47 @@ impl Browser {
             }
             _ => Err("Unsupported browser action".into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    #[test]
+    fn temporary_page_survives_worker_exit() -> Result<()> {
+        let mut browser = std::thread::spawn(|| -> Result<Browser> {
+            tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+                let mut browser=Browser::launch(true).await?;
+                let listener=std::net::TcpListener::bind("127.0.0.1:0")?;
+                let url=format!("http://{}/",listener.local_addr()?);
+                let server=std::thread::spawn(move || -> std::io::Result<()> {
+                    use std::io::{Read,Write};
+                    let (mut stream,_)=listener.accept()?;
+                    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+                    let _=stream.read(&mut [0u8;4096])?;
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\n\r\n<body onclick='document.title=42' style='height:2000px'>Ready</body>")
+                });
+                browser.execute(&Call{name:"browser.navigate".into(),arguments:json!({"url":url})},Path::new(".")).await?;
+                server.join().unwrap()?;
+                assert!(browser.handoff().await.is_some());
+                Ok(browser)
+            })
+        }).join().unwrap()?;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                assert!(
+                    browser
+                        .preview_input((-0.1, 0.), (0., 0.), None)
+                        .await
+                        .is_err()
+                );
+                browser.preview_input((0.5, 0.5), (0.5, 0.5), None).await?;
+                assert_eq!(browser.evaluate("document.title").await?, "42");
+                browser.disconnect().await;
+                Ok(())
+            })
     }
 }

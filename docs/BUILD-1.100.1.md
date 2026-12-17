@@ -4,11 +4,19 @@ Both packages use the optimized release profile and locked dependencies. Check t
 
 ## Linux x86-64
 
-Linux package 0.3.33-2 restores the Agent Setting and Browser cards from Qyroq Desktop v3 (68318d5). The previous Linux package used an older three-card inspector. The Windows archive is unchanged.
+Linux 0.3.33-3 adds mouse input to the private browser. Click, scroll or drag after the agent finishes. Drag events are sent on release. The agent and user cannot operate the page simultaneously. Imported sessions remain external. The chat prompt now favors conversational replies and keeps usage statistics out of the answer.
 
-Formatting and Clippy passed. The workspace passed 139 tests. Two paid provider tests and the systemd user timer test were skipped. Run `python3 scripts/smoke-inspector.py` after a release build to check both cards and local navigation. The test uses Xvfb, xdotool, Tesseract, Pillow and Chromium. See [Agent Setting](screenshots/agent-setting.png) and [Browser](screenshots/browser-page.png).
+Formatting and Clippy passed. The workspace passed 140 tests with three ignored, including the systemd timer test. A Chromium test confirmed that a temporary page survives the agent worker exiting.
+
+Two ignored provider suites were run separately against SubQ `subq-savant-1.4` using synthetic data. All nine scenarios passed, including four conversations without tool calls, parallel inventory totals, arithmetic and image reading. These checks preceded the final summary formatting and browser lifetime changes. They do not establish accuracy on other tasks.
+
+The packaged executable passed the GUI smoke test and two consecutive inspector runs with 100 ms between drag events. An earlier zero-delay synthetic drag timed out. Instantaneous gestures remain unverified.
+
+Run `python3 scripts/smoke-inspector.py` after a release build to check the sidebar, local navigation and mouse events. The test uses Xvfb, xdotool, Tesseract, Pillow and Chromium. See [Agent Setting](screenshots/agent-setting.png) and [Browser](screenshots/browser-click.png).
 
 ## Windows x86-64
+
+The Windows archive is unchanged. [Settings → Appearance](screenshots/windows-appearance.png) shows the transparency slider in Wine 10. The application reported the OS backdrop enabled. The code requests Mica with an Acrylic fallback. Wine does not verify the visual result under Windows Desktop Window Manager.
 
 Cross-compiled for x86_64-pc-windows-gnu. The release executable rendered a desktop window under Wine 10. The Windows-specific suite passed eight tests. The separate Notepad launch and three attachment tests passed. Windows Calculator was unavailable. Formatting and core Clippy passed. Testing on real Windows 10 and 11 is pending.
 

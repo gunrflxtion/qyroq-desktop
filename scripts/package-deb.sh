@@ -7,7 +7,7 @@ if [[ "$(dpkg --print-architecture)" != amd64 ]]; then
     exit 1
 fi
 "$QYROQ_ROOT/scripts/build.sh"
-QYROQ_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)-2"
+QYROQ_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)-3"
 QYROQ_STAGE="$(mktemp -d "$QYROQ_ROOT/.cache/deb.XXXXXX")"
 trap 'rm -rf -- "$QYROQ_STAGE"' EXIT
 install -Dm755 target/release/qyroq "$QYROQ_STAGE/usr/bin/qyroq"

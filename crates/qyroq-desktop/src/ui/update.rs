@@ -1625,6 +1625,19 @@ impl App {
                     }
                 };
                 match event {
+                    Event::BrowserReady(browser, url, image)
+                        if session == self.session
+                            && self.web.agent
+                            && !self.page_loading
+                            && !*task.cancel.borrow()
+                            && self.tabs.contains(&ToolTab::Browser)
+                            && self.browser_session
+                                == qyroq_core::integrations::BrowserSession::Temporary =>
+                    {
+                        self.web.adopt(*browser, url.clone());
+                        self.browser_preview =
+                            Some((session, super::browser::Preview::new(url, Some(image))));
+                    }
                     Event::BrowserPreview(page, jpeg)
                         if session == self.session && !*task.cancel.borrow() =>
                     {
