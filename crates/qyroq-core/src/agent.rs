@@ -2477,7 +2477,11 @@ async fn execute(
                                 .as_array()
                                 .into_iter()
                                 .flatten()
-                                .filter_map(|e| e["name"].as_str())
+                                .flat_map(|e| {
+                                    [e["name"].as_str(), e["text"].as_str()]
+                                        .into_iter()
+                                        .flatten()
+                                })
                                 .collect::<Vec<_>>()
                                 .join("\n");
                             evidence = Some((false, names));

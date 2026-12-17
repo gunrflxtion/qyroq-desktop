@@ -82,6 +82,25 @@ async fn details(bus: &Connection, object: &Reference) -> Result<(String, String
     ))
 }
 
+// Best-effort read of an element's visible text through the AT-SPI Text
+// interface. Most elements (containers, buttons) do not implement it, so
+// any failure just means "no text". Capped at 200 chars to keep inspect
+// rows small; the full text stays one desktop.read away.
+async fn element_text(bus: &Connection, object: &Reference) -> Option<String> {
+    let p = proxy(bus, object, TEXT).await.ok()?;
+    let count: i32 = p.get_property("CharacterCount").await.ok()?;
+    if count <= 0 {
+        return None;
+    }
+    let text: String = p.call("GetText", &(0i32, count.clamp(0, 200))).await.ok()?;
+    let text = text.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.chars().take(200).collect())
+    }
+}
+
 fn state(states: &[u32], bit: usize) -> bool {
     states
         .get(bit / 32)
@@ -523,7 +542,11 @@ impl Desktop {
                     let id = self.next_id;
                     let name: String = name.chars().take(150).collect();
                     let title: String = window_name.chars().take(120).collect();
-                    rows.push(json!({"id":id,"name":name,"role":role,"window":title,"editable":state(&states, EDITABLE_STATE)}));
+                    let mut row = json!({"id":id,"name":name,"role":role,"window":title,"editable":state(&states, EDITABLE_STATE)});
+                    if let Some(text) = element_text(bus, &entry).await {
+                        row["text"] = json!(text);
+                    }
+                    rows.push(row);
                     self.nodes.insert(
                         id,
                         Target {
