@@ -34,6 +34,10 @@ pub struct Context {
     pub(crate) requested_browser: bool,
     pub(crate) allowed_calls: std::collections::HashSet<String>,
     pub(crate) task_approvals: Vec<crate::agent::TaskApproval>,
+    /// Tiered authorization untuk aksi run ini (Policy qyroq-obs).
+    /// Dibuat default di `Context::new`; run mengisi tenggatnya dari
+    /// `Options::timeout_secs`.
+    pub(crate) policy: crate::policy::Policy,
     pub(crate) desktop_lease: Option<tokio::sync::MutexGuard<'static, ()>>,
     pub desktop: crate::desktop::Desktop,
     pub(crate) browser_fallback: bool,
@@ -195,6 +199,7 @@ impl Context {
             requested_browser: false,
             allowed_calls: Default::default(),
             task_approvals: Vec::new(),
+            policy: crate::policy::Policy::default(),
             desktop_lease: None,
             desktop: crate::desktop::Desktop::default(),
             browser_fallback: false,

@@ -575,6 +575,32 @@ pub async fn perform(
         } else {
             target
         };
+        // Policy (qyroq-obs): tiered authorization. Hanya tool interaksi
+        // desktop/browser yang diklasifikasikan; sisanya jatuh ke dialog di
+        // bawah. Pemeriksaan replay-denied di atas sudah berjalan, jadi
+        // Policy tidak pernah menghidupkan kembali aksi yang ditolak user.
+        let mut policy_allow = false;
+        let mut policy_class: Option<String> = None;
+        if let Some(req) = crate::policy::classify(call, &target) {
+            match context.policy.authorize(&req) {
+                crate::policy::Decision::Allow => policy_allow = true,
+                crate::policy::Decision::Pause { class } => policy_class = Some(class),
+                crate::policy::Decision::Deny(reason) => {
+                    context.store.action_state(
+                        id,
+                        "denied",
+                        &format!("Denied by policy: {reason}"),
+                    )?;
+                    return Err(format!("Action denied by policy: {reason}").into());
+                }
+                crate::policy::Decision::Stop(reason) => {
+                    context
+                        .store
+                        .action_state(id, "failed", &format!("Run stopped: {reason}"))?;
+                    return Err(format!("Run stopped: {reason}").into());
+                }
+            }
+        }
         let app = match call.name.as_str() {
             "desktop.read" => target["application"].as_str(),
             _ => call.arguments["app"].as_str(),
@@ -682,12 +708,19 @@ pub async fn perform(
                 | "desktop.close"
         );
         let publish = call.name == "browser.click" && target.get("draft").is_some();
+        // Teks scope dialog untuk kelas Tier 2 yang menunggu persetujuan.
+        let policy_scope: Option<String> = policy_class.as_deref().map(|class| {
+            format!(
+                "Approve once: this covers {class} up to {} times during this run.",
+                crate::policy::GRANT_USES
+            )
+        });
         let arguments = serde_json::json!({
             "workspace": context.workspace,
             "arguments": call.arguments,
             "target": target,
             "browser": browser,
-            "task_scope": if shared.is_some(){Some("One read of the shared tab only.")}else if call.name=="desktop.saved"{Some("Send this exact message once to the displayed Telegram Saved Messages window.")}else if call.name=="skill.learn" {Some("Save this procedure for future tasks in this chat.")} else if call.name=="desktop.scan" && call.arguments["vision"]==true {Some("Send a screenshot of this entire window and its OCR text to your model provider once. Check for private content.")} else if window_input { Some("Allow once or approve the remaining routine actions in this task. Scanned text goes to your model provider.") } else if publish {
+            "task_scope": if let Some(scope) = policy_scope.as_deref() {Some(scope)} else if shared.is_some(){Some("One read of the shared tab only.")}else if call.name=="desktop.saved"{Some("Send this exact message once to the displayed Telegram Saved Messages window.")}else if call.name=="skill.learn" {Some("Save this procedure for future tasks in this chat.")} else if call.name=="desktop.scan" && call.arguments["vision"]==true {Some("Send a screenshot of this entire window and its OCR text to your model provider once. Check for private content.")} else if window_input { Some("Allow once or approve the remaining routine actions in this task. Scanned text goes to your model provider.") } else if publish {
                 Some("Allow publishes this draft. Review the text and account before confirming.")
             } else { match &grant_scope {
                 Some(TaskApproval::Desktop(_)) if includes_search => Some("Allow covers opening Telegram, searching, and reading results during this task. Always Allow covers every action for the rest of this task."),
@@ -711,7 +744,10 @@ pub async fn perform(
             || matches!(call.name.as_str(), "desktop.press" | "desktop.activate")
                 && target.get("last_draft").is_some_and(|d| !d.is_null());
         let already_allowed = !sensitive && (reuse_task_approval || repeated_call);
-        let decision = if already_allowed {
+        let decision = if policy_allow {
+            // Policy Tier 0/1 atau Tier 2 yang kuotanya masih ada: tanpa dialog.
+            Approval::Allow
+        } else if already_allowed {
             Approval::Allow
         } else {
             events
@@ -725,6 +761,12 @@ pub async fn perform(
                 .map_err(|_| "The interface is unavailable to request approval")?;
             receiver.await.unwrap_or(Approval::Deny)
         };
+        // Tier 2 yang disetujui sekali di dialog: isi kuota kelasnya.
+        if decision != Approval::Deny
+            && let Some(class) = &policy_class
+        {
+            context.policy.grant(class, crate::policy::GRANT_USES);
+        }
         if decision == Approval::Always
             && matches!(grant_scope, Some(TaskApproval::Browser(_)))
             && !context.task_approvals.contains(&TaskApproval::BrowseTask)
@@ -1016,6 +1058,9 @@ pub async fn run(
     context.documents = options.documents.clone();
     context.full_access = options.full_access;
     context.desktop_browser = options.desktop_browser;
+    // Tenggat Policy dari timeout run. Step cap sengaja tidak diisi:
+    // Qyroq menghapusnya (ff2703e) dan Policy tidak boleh menghidupkannya.
+    context.policy.set_deadline(Duration::from_secs(timeout));
 
     context.browser_session = options.browser_session;
     context.plugins = options.plugins.clone();
@@ -1802,7 +1847,14 @@ async fn execute(
     let mut pending_browser = false;
     let mut pending_app: Option<String> = None;
     let mut evidence: Option<(bool, String)> = None;
-    let mut verification_nudged = false;
+    // Gate verifikasi tiga keadaan (qyroq-obs): penghitung ini menggantikan
+    // `verification_nudged` yang lama (satu teguran lalu run dimatikan).
+    // `pending_gate_checks` menghitung teguran untuk klik yang belum
+    // terverifikasi; `milestone_gate_checks` untuk milestone yang belum
+    // terpenuhi. Keduanya direset saat status pending/milestone berubah.
+    let mut pending_gate_checks: u32 = 0;
+    let mut milestone_gate_checks: u32 = 0;
+    let mut milestone_front: Option<String> = None;
     let mut failed_reads = 0;
     let mut observation_requested = false;
     let mut draft_checked = false;
@@ -1996,15 +2048,35 @@ async fn execute(
                 Ok(Decision::Tool { .. }) | Ok(Decision::Done { success: false, .. })
             )
         {
-            if verification_nudged {
-                return Err(
-                    "No result was verified after the click. Check the target before retrying."
-                        .into(),
-                );
+            // Gate tiga keadaan (qyroq-obs): tanpa observasi baru, ini
+            // Uncertain, bukan Fail. Observasi ulang sampai 3x; baru setelah
+            // itu run berakhir dan meminta pengguna. Gate lama mematikan run
+            // setelah satu teguran, padahal hasilnya sering sudah benar.
+            let criteria: Vec<crate::gate::Criterion> = plan
+                .next_expect()
+                .into_iter()
+                .map(|needle| crate::gate::Criterion::Present { needle })
+                .collect();
+            let verdict =
+                crate::gate::evaluate(&criteria, evidence.as_ref().map(|(_, text)| text.as_str()));
+            pending_gate_checks += 1;
+            match crate::gate::gate(&verdict, pending_gate_checks) {
+                crate::gate::GateAction::Continue => {
+                    pending_browser = false;
+                    pending_app = None;
+                    pending_gate_checks = 0;
+                }
+                crate::gate::GateAction::Reobserve | crate::gate::GateAction::Retry => {
+                    messages.push(Message{role:"user".into(),content:"No verified result after click. Read a visible confirmation, verify the receipt with agent.verify or report failure. Do not repeat the click.".into()});
+                    continue;
+                }
+                _ => {
+                    return Err(
+                        "No result was verified after the click. The application did not show a verifiable result after several checks. Check the target before retrying."
+                            .into(),
+                    );
+                }
             }
-            verification_nudged = true;
-            messages.push(Message{role:"user".into(),content:"No verified result after click. Read a visible confirmation, verify the receipt with agent.verify or report failure. Do not repeat the click.".into()});
-            continue;
         }
         if let Some(next) = plan.next()
             && !matches!(
@@ -2012,8 +2084,35 @@ async fn execute(
                 Ok(Decision::Tool { .. }) | Ok(Decision::Done { success: false, .. })
             )
         {
-            messages.push(Message{role:"user".into(),content:format!("Unverified milestone {next}. Check evidence or report failure. Never replay a submission.")});
-            continue;
+            // Gate tiga keadaan untuk milestone: tanpa observasi -> Uncertain
+            // (observasi ulang sampai 3x); observasi ada tapi `expect` tidak
+            // terpenuhi -> Fail (coba ulang sekali, lalu berhenti). Blok lama
+            // mengulang tanpa batas sampai token budget habis.
+            if milestone_front.as_deref() != Some(next.as_str()) {
+                milestone_front = Some(next.clone());
+                milestone_gate_checks = 0;
+            }
+            let criteria: Vec<crate::gate::Criterion> = plan
+                .next_expect()
+                .into_iter()
+                .map(|needle| crate::gate::Criterion::Present { needle })
+                .collect();
+            let verdict =
+                crate::gate::evaluate(&criteria, evidence.as_ref().map(|(_, text)| text.as_str()));
+            milestone_gate_checks += 1;
+            match crate::gate::gate(&verdict, milestone_gate_checks) {
+                crate::gate::GateAction::Continue => {}
+                crate::gate::GateAction::Reobserve | crate::gate::GateAction::Retry => {
+                    messages.push(Message{role:"user".into(),content:format!("Unverified milestone {next}. Check evidence or report failure. Never replay a submission.")});
+                    continue;
+                }
+                _ => {
+                    return Err(format!(
+                        "Milestone could not be verified: {next}. Check the evidence or report failure."
+                    )
+                    .into());
+                }
+            }
         }
         if let Some(window) = context.desktop.pending_window()
             && !matches!(
@@ -2454,12 +2553,12 @@ async fn execute(
                         "browser.click" => {
                             pending_browser = true;
                             evidence = None;
-                            verification_nudged = false;
+                            pending_gate_checks = 0;
                         }
                         "desktop.activate" | "desktop.press" => {
                             pending_app = clicked_app.clone();
                             evidence = None;
-                            verification_nudged = false;
+                            pending_gate_checks = 0;
                         }
                         "browser.text" if pending_browser => {
                             evidence = Some((true, output.clone()))
@@ -2498,6 +2597,7 @@ async fn execute(
                     if completed && call.name == "browser.text" && pending_browser {
                         pending_browser = false;
                         evidence = None;
+                        pending_gate_checks = 0;
                     }
                     // Any completed observation of the pending app clears
                     // it: inspect and search by app argument, read by the
@@ -2525,6 +2625,7 @@ async fn execute(
                     if observed_pending_app {
                         pending_app = None;
                         evidence = None;
+                        pending_gate_checks = 0;
                     }
                     if let Some((browser, text)) = &evidence
                         && call.arguments["expect"].as_str().is_some_and(|s| {
@@ -2537,6 +2638,7 @@ async fn execute(
                             pending_app = None;
                         }
                         evidence = None;
+                        pending_gate_checks = 0;
                     }
                 }
                 if completed && call.name == "report.pdf" && output.starts_with("Saved ") {
@@ -2568,6 +2670,9 @@ async fn execute(
                     }
                 ));
                 if plan.next().is_some() && completed && plan.observe(&call, &output) {
+                    // Milestone maju: reset penghitung gate untuk milestone berikutnya.
+                    milestone_gate_checks = 0;
+                    milestone_front = None;
                     let progress = plan.next().map_or_else(
                         || "All planned checks passed".into(),
                         |next| format!("Next milestone {next}"),

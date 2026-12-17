@@ -59,6 +59,11 @@ impl Plan {
     pub(crate) fn next_tool(&self) -> Option<&str> {
         self.remaining.front().map(|m| m.tool.as_str())
     }
+    /// String `expect` dari milestone terdepan, bila ada. Dipakai gate
+    /// verifikasi sebagai kriteria yang bisa diperiksa.
+    pub(crate) fn next_expect(&self) -> Option<String> {
+        self.remaining.front().and_then(|m| m.expect.clone())
+    }
     pub(crate) fn remaining(&self) -> usize {
         self.remaining.len()
     }
