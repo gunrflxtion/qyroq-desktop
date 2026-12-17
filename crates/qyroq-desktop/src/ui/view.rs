@@ -587,7 +587,7 @@ impl App {
                     card = card.push(
                         markdown::view(
                             content.items(),
-                            markdown::Settings::with_text_size(13, self.theme()),
+                            markdown::Settings::with_text_size(14, self.theme()),
                         )
                         .map(Message::Link),
                     );
@@ -612,7 +612,7 @@ impl App {
                         .style(theme::panel),
                     row![
                         Space::new().width(Length::Fill),
-                        button(
+                        bubble.formatted.as_ref().map(|_| button(
                             text(if bubble.selecting {
                                 "Preview"
                             } else {
@@ -621,7 +621,7 @@ impl App {
                             .size(12)
                         )
                         .style(theme::quiet)
-                        .on_press(Message::ToggleSelection(index)),
+                        .on_press(Message::ToggleSelection(index))),
                         copy
                     ],
                 ]
@@ -673,7 +673,7 @@ impl App {
             } else {
                 markdown::view(
                     task.live_markdown.items(),
-                    markdown::Settings::with_text_size(13, self.theme()),
+                    markdown::Settings::with_text_size(14, self.theme()),
                 )
                 .map(Message::Link)
             };

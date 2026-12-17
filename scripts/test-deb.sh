@@ -3,7 +3,7 @@ set -euo pipefail
 QYROQ_ROOT="$(cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$QYROQ_ROOT"
 mkdir -p output
-QYROQ_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)-3"
+QYROQ_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)-4"
 QYROQ_DOCKER_ARGS=(--rm --security-opt no-new-privileges -e "QYROQ_PACKAGE=/packages/qyroq_${QYROQ_VERSION}_amd64.deb" -v "$QYROQ_ROOT/dist:/packages:ro")
 if [[ -d .cache/ubuntu-runtime-debs ]]; then
     python3 scripts/deb-test-repository.py

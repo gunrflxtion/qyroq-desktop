@@ -5,11 +5,13 @@
 [linux.zip](dist/linux.zip) · [window.zip](dist/window.zip) · [SHA-256](dist/SHA256SUMS) ·
 [Build and test report](docs/BUILD-1.100.1.md)
 
-Select **Download raw file**. For Debian or Ubuntu x64, extract linux.zip and install the included .deb package. Close Qyroq before upgrading to 0.3.33-3, then launch it again.
+Select **Download raw file**. For Debian or Ubuntu x64, extract linux.zip and install the included .deb package. Close Qyroq before upgrading to 0.3.33-4, then launch it again.
+
+Assistant replies open with formatted headings, bold text, lists and code, including in saved conversations. Choose **Select text** to select exact Markdown, then **Preview** to return. The copy icon copies the full reply in preview mode.
 
 ## Windows 10 and 11 x64 · Preview
 
-[Full English guide](docs/WINDOWS.md) · [Windows source](https://github.com/gunrflxtion/qyroq-desktop/tree/windows-source-0.3.33)
+[Full English guide](docs/WINDOWS.md) · [Windows source](https://github.com/gunrflxtion/qyroq-desktop/tree/windows-source-0.3.33-4)
 
 Select **Download raw file**, extract the ZIP and open **qyroq.exe**. This unsigned preview was tested under Wine 10. Testing on actual Windows 10 and 11 machines is still pending.
 

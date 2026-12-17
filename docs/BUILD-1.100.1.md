@@ -2,7 +2,13 @@
 
 Both packages use the optimized release profile and locked dependencies. Check the downloads against [SHA256SUMS](../dist/SHA256SUMS). The Windows package remains an unsigned preview.
 
-## Linux x86-64
+## Chat update · 0.3.33-4
+
+The packaged [Linux app](screenshots/chat-linux.png) and [Windows executable under Wine 10](screenshots/chat-windows.png) displayed the same restored Indonesian report with bold folder names and two lists. The previous Windows executable displayed Markdown delimiters on that fixture. Both new screenshots passed OCR checks and visual review. Run `python3 scripts/smoke-chat.py` on Linux with Xvfb, xdotool, Pillow, ImageMagick and Tesseract. The test uses synthetic history without a live provider.
+
+The Linux workspace passed 141 tests with three ignored. Formatting, Linux Clippy and the Linux GUI smoke test passed. Windows was cross-compiled and smoke-tested under Wine only. The earlier Windows suite and live model checks below were not repeated for this revision. Both offline audits returned ten warnings. The license check still fails.
+
+## Previous Linux x86-64 checks
 
 Linux 0.3.33-3 adds mouse input to the private browser. Click, scroll or drag after the agent finishes. Drag events are sent on release. The agent and user cannot operate the page simultaneously. Imported sessions remain external. The chat prompt now favors conversational replies and keeps usage statistics out of the answer.
 
@@ -14,9 +20,9 @@ The packaged executable passed the GUI smoke test and two consecutive inspector 
 
 Run `python3 scripts/smoke-inspector.py` after a release build to check the sidebar, local navigation and mouse events. The test uses Xvfb, xdotool, Tesseract, Pillow and Chromium. See [Agent Setting](screenshots/agent-setting.png) and [Browser](screenshots/browser-click.png).
 
-## Windows x86-64
+## Previous Windows x86-64 checks
 
-The Windows archive is unchanged. [Settings → Appearance](screenshots/windows-appearance.png) shows the transparency slider in Wine 10. The application reported the OS backdrop enabled. The code requests Mica with an Acrylic fallback. Wine does not verify the visual result under Windows Desktop Window Manager.
+[Settings → Appearance](screenshots/windows-appearance.png) shows the transparency slider in Wine 10. The application reported the OS backdrop enabled. The code requests Mica with an Acrylic fallback. Wine does not verify the visual result under Windows Desktop Window Manager.
 
 Cross-compiled for x86_64-pc-windows-gnu. The release executable rendered a desktop window under Wine 10. The Windows-specific suite passed eight tests. The separate Notepad launch and three attachment tests passed. Windows Calculator was unavailable. Formatting and core Clippy passed. Testing on real Windows 10 and 11 is pending.
 
