@@ -5,7 +5,7 @@ use qyroq_core::{
     provider::{Config, Provider},
     sandbox,
     store::Store,
-    tools::{Call, Context, read_file},
+    tools::{Call, Context},
 };
 use serde_json::{Value, json};
 use std::{
@@ -90,6 +90,7 @@ impl Mock {
             while !signal.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
                         stream
                             .set_read_timeout(Some(Duration::from_secs(3)))
                             .unwrap();
@@ -516,8 +517,10 @@ async fn git_status_diff_and_log_work_inside_read_only_sandbox() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn filesystem_checkpoint_and_workspace_isolation() {
+    use qyroq_core::tools::read_file;
     let f = Fixture::new();
     let (store, run) = f.run();
     let mut context = f.context(run);
@@ -1056,8 +1059,8 @@ async fn native_workspace_checkpoints_restore_scoped_changes() {
         panic!("Expected two checkpoints, got {entries:?}");
     };
     assert_eq!(
-        (new.path.as_str(), new.created_file),
-        ("nested/new.txt", true)
+        (std::path::Path::new(&new.path), new.created_file),
+        (std::path::Path::new("nested/new.txt"), true)
     );
     assert_eq!(
         (patch.path.as_str(), patch.created_file),
@@ -1094,6 +1097,7 @@ async fn native_workspace_checkpoints_restore_scoped_changes() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn native_full_access_uses_host_paths_and_environment_without_permissions() {
     let f = Fixture::new();
@@ -2324,6 +2328,7 @@ async fn last_file_write_gets_summary_without_repeated_approval() {
     assert_eq!(store.action_count(run).unwrap(), 1);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn hybrid_codespace_lifecycle() {
     use qyroq_core::hybrid::HybridState;

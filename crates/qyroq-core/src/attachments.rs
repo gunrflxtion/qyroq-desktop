@@ -107,10 +107,11 @@ impl Document {
         let mut names = vec![];
         let mut bytes = 0;
         for name in archive.file_names().skip(offset as usize) {
+            let name = name?;
             if name.len() > 1024 {
                 return Err("ZIP entry name too long".into());
             }
-            bytes += serde_json::to_string(name)?.len() + 1;
+            bytes += serde_json::to_string(&name)?.len() + 1;
             if bytes > 6000 || names.len() == 100 {
                 break;
             }
@@ -222,11 +223,12 @@ pub fn skills<R: Read + Seek>(r: R) -> Result<BTreeMap<String, String>> {
     let mut bytes = 0;
     for i in 0..z.len() {
         let mut f = z.by_index(i)?;
-        if f.name().rsplit('/').next() != Some("SKILL.md") {
+        let name = f.name()?;
+        if name.rsplit('/').next() != Some("SKILL.md") {
             continue;
         }
         let path = f.enclosed_name().ok_or("Invalid skill path")?;
-        if !f.is_file() || f.encrypted() || f.name().split('/').any(|s| s == "..") {
+        if !f.is_file() || f.encrypted() || name.split('/').any(|s| s == "..") {
             return Err("Invalid skill entry".into());
         }
         let mut text = String::new();
