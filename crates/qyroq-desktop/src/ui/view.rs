@@ -499,14 +499,7 @@ impl App {
     fn chat(&self) -> Element<'_, Message> {
         let t = self.tokens();
         if self.session == 0 {
-            let notice = if self.status.ends_with(" dihapus.") {
-                self.status.as_str()
-            } else {
-                ""
-            };
-            return container(text(notice).color(t.secondary))
-                .center(Length::Fill)
-                .into();
+            return container(text("")).center(Length::Fill).into();
         }
         let top = row![
             self.task_tabs(),

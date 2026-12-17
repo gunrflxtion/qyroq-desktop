@@ -2,6 +2,12 @@
 
 Both packages use the optimized release profile and locked dependencies. Check the downloads against [SHA256SUMS](../dist/SHA256SUMS). The Windows package remains an unsigned preview.
 
+## Linux 0.3.33-7 · Agent numbering
+
+New Agent reuses the lowest available number with a fresh session ID. Deleting the last agent leaves a blank panel without a notification. The packaged X11 test repeated deletion and recreation twice each for Agent 1, Agent 2 and Agent 3. The UI regression test also covered a gap between Agent 1 and Agent 3.
+
+Executable SHA-256 `03d7de5e10e59885fce8d0b9d150bffea6f39a1dcbc845eb5fd99b4be8daa8d6`. Formatting and Clippy passed. Workspace tests passed with 142 successes and three ignored. Offline audit reported ten warnings. The dependency license check failed. Windows is unchanged.
+
 ## Linux 0.3.33-6 · BUG-01 correction
 
 Deleting the last agent leaves the list empty across restarts. Click **New Agent** to create another session. The packaged executable passed an X11 test with 23 synthetic messages and one run. After deletion and restart, all three tables were empty. A separate regression test verified draft and attachment cleanup.

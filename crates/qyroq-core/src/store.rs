@@ -195,14 +195,18 @@ impl Store {
     }
 
     pub fn create_session(&self) -> Result<i64> {
-        self.0
-            .execute("INSERT INTO sessions(title) VALUES ('New Agent')", [])?;
-        let id = self.0.last_insert_rowid();
+        // With N sessions, at least one of the first N+1 labels is free.
+        // Allocate it atomically while keeping the session ID independent.
         self.0.execute(
-            "UPDATE sessions SET title=? WHERE id=?",
-            params![format!("Agent {id}"), id],
+            "WITH candidates(n) AS (
+                SELECT 1 UNION ALL SELECT row_number() OVER () + 1 FROM sessions
+             )
+             INSERT INTO sessions(title)
+             SELECT 'Agent ' || min(n) FROM candidates
+             WHERE 'Agent ' || n NOT IN (SELECT title FROM sessions WHERE title IS NOT NULL)",
+            [],
         )?;
-        Ok(id)
+        Ok(self.0.last_insert_rowid())
     }
 
     pub fn rename_session(&self, id: i64, title: &str) -> Result<()> {

@@ -119,7 +119,6 @@ impl App {
                             let _ = self.refresh_choices();
                         }
                         self.drafts.remove(&id);
-                        self.status = format!("Agent {id} dihapus.");
                     }
                     Err(e) => self.status = e.to_string(),
                 }

@@ -1247,7 +1247,7 @@ mod tests {
         assert!(app.agents.is_empty() && app.bubbles.is_empty());
         assert!(app.attachments.is_empty() && app.editor.text().is_empty());
         assert!(app.drafts.is_empty());
-        assert!(app.status.contains("dihapus"));
+        assert!(!app.status.contains("dihapus"));
         drop(app);
 
         let store = Store::open(&database).unwrap();
@@ -1257,6 +1257,23 @@ mod tests {
         let _ = app.update(Message::NewAgent);
         assert_eq!(app.store.sessions().unwrap().len(), 1);
         assert!(app.session > third);
+        assert_eq!(app.agents[0].title, "Agent 1");
+        let _ = app.update(Message::NewAgent);
+        let old_second = app.session;
+        let _ = app.update(Message::NewAgent);
+        let _ = app.update(Message::DeleteAgent(old_second));
+        assert!(!app.status.contains("dihapus"));
+        let _ = app.update(Message::NewAgent);
+        assert_ne!(app.session, old_second);
+        assert_eq!(
+            app.agents
+                .iter()
+                .find(|a| a.id == app.session)
+                .unwrap()
+                .title,
+            "Agent 2"
+        );
+        assert!(app.agents.iter().any(|a| a.title == "Agent 3"));
         assert!(app.editor.text().is_empty() && app.attachments.is_empty());
         assert!(app.store.messages(app.session).unwrap().is_empty());
         drop(app);
