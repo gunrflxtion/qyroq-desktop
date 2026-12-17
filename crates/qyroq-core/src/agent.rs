@@ -1771,12 +1771,18 @@ async fn execute(
     // user stops it, or the token/timeout budget is exhausted. The old hard
     // step cap killed runs with work still unverified (BUG-15: "Reached the
     // limit of 3 steps."). When the budget runs out but work verifiably
-    // remains (a pending browser/app, a pending window, or a plan with
-    // unverified milestones), the budget grows by 8 steps, up to 4
-    // extensions. The token budget (ledger.reserve enforces max_tokens
-    // before every model call) and the run timeout still bound the run.
+    // remains (a pending browser/app, a pending window, a plan with
+    // unverified milestones, or the last tool call just completed
+    // successfully while the goal is still unverified), the budget grows
+    // by 8 steps, up to 4 extensions. The last-tool signal matters: a
+    // run with no plan registered (the common calculator run: apps, open,
+    // inspect, all completed) has no pending state to point at, yet it
+    // is clearly still making progress. The token budget
+    // (ledger.reserve enforces max_tokens before every model call) and
+    // the run timeout still bound the run.
     let mut budget = options.max_steps;
     let mut extensions = 0;
+    let mut last_tool_completed = false;
     for step in 0.. {
         if step > budget {
             break;
@@ -1786,7 +1792,8 @@ async fn execute(
             let work_remains = pending_browser
                 || pending_app.is_some()
                 || plan.next_tool().is_some()
-                || context.desktop.pending_window().is_some();
+                || context.desktop.pending_window().is_some()
+                || last_tool_completed;
             if work_remains && interactive_desktop && extensions < 4 {
                 budget += 8;
                 extensions += 1;
@@ -2435,6 +2442,10 @@ async fn execute(
                 let completed = exit.is_none_or(|n| n == 0)
                     && context.store.last_completed(run, &call.name)?
                     && !output.starts_with("TOOL FAILED:");
+                // Remember the outcome for the budget extension: a run
+                // whose last tool call completed is making progress, so
+                // the step budget may grow even with no plan registered.
+                last_tool_completed = completed;
                 if interactive_desktop && completed {
                     match call.name.as_str() {
                         "browser.click" => {

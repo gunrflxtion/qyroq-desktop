@@ -17,23 +17,17 @@ use std::{path::PathBuf, time::Duration};
 pub fn desktop_level(prompt: &str, workload: TaskLevel, resuming: bool) -> TaskLevel {
     let lower = prompt.to_lowercase();
     let words: Vec<_> = lower.split_whitespace().collect();
-    // A bare calculator task (one calculation, no second action) is Low.
-    // A task with a sequencing word ("dan", "lalu", ...) is multi-part
-    // (open the calculator AND calculate), so it must never be forced to
-    // Low here: 3 steps cannot cover open, inspect, type, and read back.
-    // BUG-15: "buka kalkulator dan menghitung 233+123143" died twice at
-    // the 3-step limit because this rule forced it to Low.
-    if !resuming
-        && workload == TaskLevel::Low
-        && (lower.contains("kalkulator") || lower.contains("calculator"))
-        && words.len() <= 8
-        && words.iter().any(|w| w.contains('+'))
-        && !words
-            .iter()
-            .any(|w| matches!(*w, "dan" | "lalu" | "kemudian" | "and" | "then"))
-    {
-        return TaskLevel::Low;
-    }
+    // No calculator task is ever forced to Low. The old rule did that for
+    // a "bare" calculation, but even one calculation needs open, inspect,
+    // type, and read back: desktop.apps + desktop.open + desktop.inspect
+    // alone already spend the 3 Low steps, leaving nothing to calculate
+    // with. BUG-15 follow-up: "coba buka kalkulator berhitung 23+12" has
+    // no sequencing word, so the old rule still forced it to Low and the
+    // run died at "Reached the limit of 3 steps" on the fixed build too.
+    // The fall-through below gives Medium to any calculator prompt with
+    // more than 4 words, and to a bare one too (its first word is not in
+    // the Low list), so removing the rule is enough. Only "buka
+    // kalkulator" alone stays Low: open + inspect fits in 3 steps.
     if workload == TaskLevel::High
         || words.first() == Some(&"/team")
         || words
@@ -995,10 +989,21 @@ mod tests {
             ),
             TaskLevel::Medium
         );
-        // A single calculation with no second part stays Low.
+        // A single calculation is not Low either: even one calculation
+        // needs open, inspect, type, and read back, which the 3 Low steps
+        // cannot cover. BUG-15 follow-up, exact prompt from the PC run
+        // that died at the 3-step limit on the fixed build.
         assert_eq!(
             desktop_level("kalkulator 233+123143", TaskLevel::Low, false),
-            TaskLevel::Low
+            TaskLevel::Medium
+        );
+        assert_eq!(
+            desktop_level(
+                "coba buka kalkulator berhitung 23+12",
+                TaskLevel::Low,
+                false
+            ),
+            TaskLevel::Medium
         );
     }
 
