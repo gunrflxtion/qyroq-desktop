@@ -661,11 +661,19 @@ impl App {
                                 .padding([8, 18])
                                 .style(theme::outlined)
                                 .on_press(Message::Permission(request.id, Approval::Deny)),
-                            button("Allow")
-                                .width(112)
-                                .padding([8, 18])
-                                .style(theme::primary)
-                                .on_press(Message::Permission(request.id, Approval::Allow)),
+                            button(if request.title == "Allow for This Task" {
+                                "Allow for This Task"
+                            } else {
+                                "Allow"
+                            })
+                            .width(if request.title == "Allow for This Task" {
+                                180
+                            } else {
+                                112
+                            })
+                            .padding([8, 18])
+                            .style(theme::primary)
+                            .on_press(Message::Permission(request.id, Approval::Allow)),
                             request.rememberable.then(|| button("Allow for This Task")
                                 .padding([8, 18])
                                 .style(theme::outlined)

@@ -1496,6 +1496,7 @@ impl App {
                 Level::High => provider::Effort::High,
                 Level::Max => provider::Effort::Max,
             }),
+            coordinated: cfg!(target_os = "linux") && !chat && !self.red_team.is_active(),
             team: images.is_empty()
                 && documents.is_empty()
                 && !self.red_team.is_active()
@@ -1681,21 +1682,25 @@ impl App {
                         }
                         task.permission = Some(PendingApproval {
                             id,
-                            title: format!(
-                                "Approve {tool} · Task #{} · {}",
-                                task.run,
-                                self.store
-                                    .last_user_message(session)
-                                    .ok()
-                                    .flatten()
-                                    .unwrap_or_default()
-                                    .lines()
-                                    .next()
-                                    .unwrap_or_default()
-                                    .chars()
-                                    .take(96)
-                                    .collect::<String>()
-                            ),
+                            title: if tool == "task.start" {
+                                "Allow for This Task".into()
+                            } else {
+                                format!(
+                                    "Coordinator · Approve {tool} · Task #{} · {}",
+                                    task.run,
+                                    self.store
+                                        .last_user_message(session)
+                                        .ok()
+                                        .flatten()
+                                        .unwrap_or_default()
+                                        .lines()
+                                        .next()
+                                        .unwrap_or_default()
+                                        .chars()
+                                        .take(96)
+                                        .collect::<String>()
+                                )
+                            },
                             scope,
                             details: serde_json::to_string_pretty(&arguments).unwrap_or_default(),
                             rememberable,

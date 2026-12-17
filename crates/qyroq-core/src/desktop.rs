@@ -10,7 +10,7 @@ use std::{
 };
 use zbus::{Connection, Proxy, zvariant::OwnedObjectPath};
 
-pub const CATALOG: &str = "desktop.apps {query?,offset?}; desktop.open {app}; desktop.search {app:'Telegram',query}; desktop.inspect {app,window?,query?,offset?}; desktop.read {id}; desktop.activate {id,action?,recipient?}; desktop.type {id,text}; desktop.press {id,key:'Enter',recipient}. For Telegram searches use desktop.search directly. It opens or reuses Telegram, sets the search text, and reads exposed matches in one approval. Use exact app names and element IDs returned by desktop tools. Inspect again when the view changes. Use a separate approved action to send or post. For websites use browser tools. When accessible controls are unavailable on X11 use desktop.scan {window,expect?,vision?} with an exact title for OCR word centers, desktop.close {window} requests graceful close, desktop.click {window,x,y}, desktop.input {window,text} for a focused non-sensitive field or desktop.key {window,key} for Tab, Return, Escape, BackSpace, Left, Right, Up, Down, space. After input verify the expected visible phrase with expect. For icons or layout request vision:true only on non-sensitive windows with a vision model. An observation alone does not prove delivery. Never enter credentials.";
+pub const CATALOG: &str = "desktop.apps {query?,offset?}; desktop.open {app}; desktop.search {app:'Telegram',query}; desktop.inspect {app,window?,query?,offset?,expect?}; act on the returned controls. inspect rows include text with the element's visible text (up to 200 chars); use it before calling desktop.read or desktop.scan. desktop.read {id}; desktop.activate {id,action?,recipient?}; desktop.type {id,text}; desktop.press {id,key:'Enter',recipient}. For Telegram searches use desktop.search directly. It opens or reuses Telegram, sets the search text, and reads exposed matches under the run-start approval. Use exact app names and element IDs returned by desktop tools. Inspect again when the view changes. Send or post only within the initial task grant. For websites use browser tools. When accessible controls are unavailable on X11 use desktop.scan {window,expect?,vision?} with an exact title for OCR word centers, desktop.close {window} requests graceful close, desktop.click {window,x,y}, desktop.input {window,text} for a focused non-sensitive field or desktop.key {window,key} for Tab, Return, Escape, BackSpace, Left, Right, Up, Down, space. After input verify the expected visible phrase with expect. For icons or layout request vision:true only on non-sensitive windows with a vision model. An observation alone does not prove delivery. Never enter credentials.";
 
 const REGISTRY: &str = "org.a11y.atspi.Registry";
 const ROOT: &str = "/org/a11y/atspi/accessible/root";
@@ -513,7 +513,18 @@ impl Desktop {
                     let id = self.next_id;
                     let name: String = name.chars().take(150).collect();
                     let title: String = window_name.chars().take(120).collect();
-                    rows.push(json!({"id":id,"name":name,"role":role,"window":title,"editable":state(&states, EDITABLE_STATE)}));
+                    let text = tokio::time::timeout(std::time::Duration::from_millis(120), async {
+                        let p = proxy(bus, &entry, TEXT).await.ok()?;
+                        let count: i32 = p.get_property("CharacterCount").await.ok()?;
+                        let value: String =
+                            p.call("GetText", &(0i32, count.clamp(0, 200))).await.ok()?;
+                        Some(value.chars().take(200).collect::<String>())
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                    rows.push(json!({"id":id,"name":name,"text":text,"role":role,"window":title,"editable":state(&states, EDITABLE_STATE)}));
                     self.nodes.insert(
                         id,
                         Target {

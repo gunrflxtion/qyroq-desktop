@@ -21,6 +21,8 @@ pub struct Call {
 }
 
 pub struct Context {
+    pub(crate) policy: crate::agent::policy::Policy,
+    pub(crate) coordinated: bool,
     pub(crate) documents: Vec<crate::attachments::Document>,
     pub workspace: PathBuf,
     pub full_access: bool,
@@ -183,6 +185,8 @@ impl Context {
         )?;
         Ok(Self {
             workspace,
+            policy: Default::default(),
+            coordinated: false,
             full_access: false,
             documents: vec![],
             store,
@@ -242,7 +246,7 @@ impl Context {
         let call = checkpointed.as_ref().unwrap_or(call);
         if self.full_access
             && !checkpointed_write
-            && !(call.name == "terminal.run" && self.hybrid.is_some())
+            && !(call.name == "terminal.run" && (self.hybrid.is_some() || self.coordinated))
             && let Some(result) = crate::native_tools::execute(&self.workspace, call).await
         {
             return result;
@@ -434,7 +438,7 @@ impl Context {
                     let output = crate::hybrid::run_remote(target, &argv, 60).await?;
                     return Ok(format!("[ran in the cloud]\n{output}"));
                 }
-                if self.full_access {
+                if self.full_access && !self.coordinated {
                     let result = crate::native_tools::execute(&self.workspace, call)
                         .await
                         .expect("native terminal tool is registered");
@@ -455,7 +459,11 @@ impl Context {
                             .and_then(Value::as_bool)
                             .unwrap_or(false),
                     )?,
-                    30,
+                    if self.coordinated {
+                        crate::native_tools::command_timeout(call)?
+                    } else {
+                        30
+                    },
                 )
                 .await;
                 // A local timeout routes subsequent terminal steps to the cloud.

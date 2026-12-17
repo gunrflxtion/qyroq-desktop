@@ -2498,3 +2498,113 @@ esac
     }
     assert!(!f.work.join("should-not-exist").exists());
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+async fn coordinator_crosses_32_steps_and_rechecks_rejected_evidence() {
+    let f = Fixture::new();
+    let (_store, run) = f.run();
+    for i in 1..=33 {
+        fs::write(f.work.join(format!("item{i}")), "saved").unwrap();
+    }
+    let counter = std::sync::atomic::AtomicUsize::new(0);
+    let server = Mock::new(move |request| {
+        assert_eq!(request["model"], "test-model");
+        let i = counter.fetch_add(1, Ordering::SeqCst);
+        let d = match i {
+            0 => {
+                json!({"steps":[{"role":"builder","task":"read files","acceptance":"33 files read"}]})
+            }
+            1..=33 => {
+                json!({"kind":"tool","name":"file.read","arguments":{"path":format!("item{i}")}})
+            }
+            35 => json!({"kind":"done","success":false,"summary":"Missing last readback"}),
+            36 => {
+                json!({"steps":[{"role":"system","task":"inspect last file","acceptance":"saved"}]})
+            }
+            37 => json!({"kind":"tool","name":"file.read","arguments":{"path":"item33"}}),
+            39 => json!({"kind":"done","success":true,"summary":"Verified all 33 files"}),
+            _ => json!({"kind":"done","success":true,"summary":"worker report"}),
+        };
+        json!({"message":{"content":d.to_string()},"prompt_eval_count":100,"eval_count":20})
+    });
+    let (events, receive) = mpsc::channel();
+    let reviewer = std::thread::spawn(move || {
+        let mut n = 0;
+        while let Ok(event) = receive.recv() {
+            if let Event::Permission { tool, response, .. } = event {
+                assert_eq!(tool, "task.start");
+                n += 1;
+                response.send(agent::Approval::Always).unwrap();
+            }
+        }
+        n
+    });
+    let (_cancel, watch) = tokio::sync::watch::channel(false);
+    let reply = agent::run(
+        config(server.url.clone()),
+        vec![Message {
+            role: "user".into(),
+            content: "Read and verify 33 files".into(),
+        }],
+        Options {
+            coordinated: true,
+            desktop_browser: true,
+            max_steps: 32,
+            max_tokens: 1_000_000,
+            workspace: f.work.clone(),
+            ..Default::default()
+        },
+        f.db.clone(),
+        run,
+        watch,
+        events,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply.content, "Verified all 33 files");
+    assert_eq!(reviewer.join().unwrap(), 1);
+    assert_eq!(fs::read_dir(&f.work).unwrap().count(), 33);
+    assert_eq!(reply.output_tokens, 800);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+async fn declined_start_precedes_the_first_model_request() {
+    let f = Fixture::new();
+    let (_store, run) = f.run();
+    let server = Mock::new(|_| panic!("model contacted before consent"));
+    let (events, rx) = mpsc::channel();
+    let reviewer = std::thread::spawn(move || {
+        while let Ok(event) = rx.recv() {
+            if let Event::Permission { tool, response, .. } = event {
+                assert_eq!(tool, "task.start");
+                response.send(agent::Approval::Deny).unwrap();
+                return;
+            }
+        }
+        panic!("missing start approval")
+    });
+    let (_cancel, watch) = tokio::sync::watch::channel(false);
+    let result = agent::run(
+        config(server.url.clone()),
+        vec![Message {
+            role: "user".into(),
+            content: "Write a file".into(),
+        }],
+        Options {
+            coordinated: true,
+            desktop_browser: true,
+            workspace: f.work.clone(),
+            ..Default::default()
+        },
+        f.db.clone(),
+        run,
+        watch,
+        events,
+    )
+    .await;
+    reviewer.join().unwrap();
+    assert!(result.err().unwrap().to_string().contains("Task declined"));
+    assert_eq!(fs::read_dir(&f.work).unwrap().count(), 0);
+}

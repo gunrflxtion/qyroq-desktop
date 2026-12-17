@@ -93,11 +93,12 @@ fn validate_input(call: &Call, width: u64, height: u64) -> Result<()> {
     match call.name.as_str() {
         "desktop.close" => {}
         "desktop.scan" => {
-            if call.arguments.get("expect").is_some_and(|v| {
-                v.as_str()
-                    .is_none_or(|s| s.trim().is_empty() || s.len() > 512)
-            }) {
-                return Err("Expected text must be 1–512 bytes".into());
+            if call
+                .arguments
+                .get("expect")
+                .is_some_and(|v| v.as_str().is_none_or(|s| !crate::plan::valid_expect(s)))
+            {
+                return Err("Expected text must be 1–512 characters".into());
             }
         }
         "desktop.click" => {

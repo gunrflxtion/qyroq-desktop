@@ -50,11 +50,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             step = counts.get(model, 0)
             counts[model] = step + 1
             if step == 0:
-                decision = {'kind': 'tool', 'name': 'file.write', 'arguments': {'path': str(outside), 'content': 'native full access'}}
+                assert 'Goal & Task Planner' in system
+                decision = {'steps': [
+                    {'role': 'builder', 'task': 'Write inside.txt', 'acceptance': 'File written and verified'},
+                    {'role': 'system', 'task': 'Verify sandbox boundary', 'acceptance': 'Outside file inaccessible'}
+                ]}
             elif step == 1:
-                decision = {'kind': 'tool', 'name': 'terminal.run', 'arguments': {'argv': ['/bin/sh', '-c', 'test -n "$HOME" && cat ../outside.txt']}}
+                assert 'builder worker' in system
+                decision = {'kind': 'tool', 'name': 'file.write', 'arguments': {'path': str(outside), 'content': 'native full access'}}
+            elif step == 3:
+                assert 'system worker' in system
+                decision = {'kind': 'tool', 'name': 'terminal.run', 'arguments': {'argv': ['/bin/sh', '-c', 'test -n "$HOME" && test -f inside.txt && test ! -e ../data/qyroq/qyroq.db']}}
             else:
-                decision = {'kind': 'done', 'summary': '<think>Verification returned the expected file content.</think>\n## Completed\n1. Wrote the file.\n2. Verified from the host terminal.\n```rust\nfn main() { println!("native"); }\n```', 'success': True}
+                if step == 5:
+                    assert 'Quality verifier' in system
+                decision = {'kind': 'done', 'summary': 'Checked the requested work.', 'success': True}
             content = json.dumps(decision)
         else:
             content = json.dumps({'kind':'done','summary':'## Native response\n\n- Provider is connected.\n- Settings are persisted.\n\n```rust\nlet native = true;\n```','success':True})
@@ -73,7 +83,7 @@ try:
         database.parent.mkdir(parents=True)
         workspace = desktop.path / 'project'
         workspace.mkdir()
-        outside = desktop.path / 'outside.txt'
+        outside = workspace / 'inside.txt'
         with sqlite3.connect(database) as connection:
             connection.execute('CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)')
             connection.executemany('INSERT INTO settings VALUES (?,?)', [('workspace',str(workspace)),('native:custom:model','custom-fixture'),('native:custom:models','["custom-fixture"]'),('native:custom:endpoint',url)])
@@ -149,7 +159,7 @@ try:
         desktop.click(900, 763)
         wait_for(lambda: sql("SELECT value FROM settings WHERE key='native:level'") == [('"Max"',)])
         desktop.key('Escape')
-        submit('Test native agent response')
+        submit('/chat Test native agent response')
         wait_for(completed)
         assert requests[-1][1]['reasoning_effort'] == 'max'
         assert requests[-1][1]['max_tokens'] == 16384
@@ -158,19 +168,19 @@ try:
         time.sleep(.1)
         desktop.click(790, 604)
         wait_for(lambda: sql("SELECT value FROM settings WHERE key='native:openai:model'") == [('mock-agent',)])
-        submit('Write a file outside the project and verify it')
+        submit('Write a file inside the project and verify terminal isolation')
         desktop.approve_action()
-        wait_for(lambda: sql("SELECT count(*) FROM actions WHERE state='completed'") == [(1,)])
-        desktop.approve_action()
+        wait_for(lambda: sql("SELECT count(*) FROM actions WHERE tool='task.start' AND state='completed'") == [(1,)])
         wait_for(completed, timeout=20)
+        assert counts['mock-agent'] == 6
         assert outside.read_text() == 'native full access'
-        assert sql("SELECT count(*) FROM actions WHERE state='completed'") == [(2,)]
+        assert sql("SELECT count(*) FROM actions WHERE state='completed' AND tool IN ('file.write','terminal.run')") == [(2,)]
         desktop.capture(ROOT / 'output/reference-agent.png')
         desktop.click(880, 802)
         time.sleep(.1)
         desktop.click(790, 694)
         wait_for(lambda: sql("SELECT value FROM settings WHERE key='native:service'") == [('custom',)])
-        submit('Use the saved custom provider')
+        submit('/chat Use the saved custom provider')
         wait_for(completed)
         assert requests[-1][1]['model'] == 'custom-fixture'
         desktop.click(191, 65)
@@ -207,6 +217,7 @@ try:
         desktop.click(790,664)
         wait_for(lambda: sql("SELECT value FROM settings WHERE key='native:openai:model'") == [('mock-slow',)])
         submit('Cancel this request')
+        desktop.approve_action()
         wait_for(lambda: requests[-1][1] is not None and requests[-1][1]['model'] == 'mock-slow')
         desktop.click(964, 802)
         wait_for(lambda: sql('SELECT state FROM runs ORDER BY id DESC LIMIT 1') == [('cancelled',)])
