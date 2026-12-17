@@ -211,7 +211,15 @@ async fn team_uses_independent_planner_reviewer_and_executor_contexts() {
         max_tokens: 200000,
         ..Default::default()
     };
-    let (events, _) = mpsc::channel();
+    let (events, receive) = mpsc::channel();
+    // Run-start Always Allow: jawab dialog persetujuan awal run (agent.run).
+    let _reviewer = std::thread::spawn(move || {
+        while let Ok(event) = receive.recv() {
+            if let Event::Permission { response, .. } = event {
+                let _ = response.send(agent::Approval::Allow);
+            }
+        }
+    });
     let (_cancel, watch) = tokio::sync::watch::channel(false);
     let reply = agent::run(
         config(server.url.clone()),
@@ -1395,7 +1403,15 @@ async fn desktop_agent_repairs_printed_calls_without_executing_them() {
         };
         json!({"message":{"content":content},"prompt_eval_count":10,"eval_count":20})
     });
-    let (events, _receiver) = mpsc::channel();
+    let (events, receive) = mpsc::channel();
+    // Run-start Always Allow: jawab dialog persetujuan awal run (agent.run).
+    let _reviewer = std::thread::spawn(move || {
+        while let Ok(event) = receive.recv() {
+            if let Event::Permission { response, .. } = event {
+                let _ = response.send(agent::Approval::Allow);
+            }
+        }
+    });
     let (_cancel, watch) = tokio::sync::watch::channel(false);
     let reply = agent::run(
         config(server.url.clone()),
@@ -1418,7 +1434,8 @@ async fn desktop_agent_repairs_printed_calls_without_executing_them() {
     .await
     .unwrap();
     assert_eq!(reply.content, "Read verified contents");
-    assert_eq!(store.action_count(run).unwrap(), 1);
+    // 2 tindakan: persetujuan run-wide di awal + file.read.
+    assert_eq!(store.action_count(run).unwrap(), 2);
     assert!(!fixture.work.join("unexpected.txt").exists());
 }
 
@@ -1631,7 +1648,15 @@ async fn workers_inspect_separate_workspace_files() {
         };
         json!({"message":{"content":content},"prompt_eval_count":50,"eval_count":10})
     });
-    let (events, _) = mpsc::channel();
+    let (events, receive) = mpsc::channel();
+    // Run-start Always Allow: jawab dialog persetujuan awal run (agent.run).
+    let _reviewer = std::thread::spawn(move || {
+        while let Ok(event) = receive.recv() {
+            if let Event::Permission { response, .. } = event {
+                let _ = response.send(agent::Approval::Allow);
+            }
+        }
+    });
     let (_cancel, watch) = tokio::sync::watch::channel(false);
     let reply = agent::run(
         config(server.url.clone()),
@@ -1714,7 +1739,15 @@ async fn workers_choose_their_own_workspace_files() {
         };
         json!({"message":{"content":content},"prompt_eval_count":50,"eval_count":10})
     });
-    let (events, _) = mpsc::channel();
+    let (events, receive) = mpsc::channel();
+    // Run-start Always Allow: jawab dialog persetujuan awal run (agent.run).
+    let _reviewer = std::thread::spawn(move || {
+        while let Ok(event) = receive.recv() {
+            if let Event::Permission { response, .. } = event {
+                let _ = response.send(agent::Approval::Allow);
+            }
+        }
+    });
     let (_cancel, watch) = tokio::sync::watch::channel(false);
     let reply = agent::run(
         config(server.url.clone()),
@@ -1795,8 +1828,14 @@ async fn empty_replies_after_pdf_retry_only_inference() {
         for event in rx {
             match event {
                 Event::Permission { response, tool, .. } => {
-                    assert_eq!(tool, "report.pdf");
-                    response.send(agent::Approval::Allow).unwrap();
+                    // Dialog pertama adalah persetujuan run-wide (agent.run);
+                    // sisanya tetap harus report.pdf seperti sebelumnya.
+                    if tool == "agent.run" {
+                        response.send(agent::Approval::Allow).unwrap();
+                    } else {
+                        assert_eq!(tool, "report.pdf");
+                        response.send(agent::Approval::Allow).unwrap();
+                    }
                 }
                 Event::Progress(status) => log.push(status),
                 _ => {}
@@ -1833,7 +1872,8 @@ async fn empty_replies_after_pdf_retry_only_inference() {
     assert!(log.contains("retrying 2/2"));
     assert!(!log.contains("microUSD"));
     assert!(result.content.contains("Laporan selesai"));
-    assert_eq!(store.action_count(run).unwrap(), 1);
+    // 2 tindakan: persetujuan run-wide di awal + report.pdf.
+    assert_eq!(store.action_count(run).unwrap(), 2);
     assert_eq!(count.load(Ordering::SeqCst), 4);
 }
 
@@ -1860,7 +1900,15 @@ async fn empty_worker_does_not_stop_executor() {
         };
         json!({"message":{"content":text},"done":true,"prompt_eval_count":42,"eval_count":1})
     });
-    let (tx, _rx) = mpsc::channel();
+    let (tx, rx) = mpsc::channel();
+    // Run-start Always Allow: jawab dialog persetujuan awal run (agent.run).
+    let _reviewer = std::thread::spawn(move || {
+        while let Ok(event) = rx.recv() {
+            if let Event::Permission { response, .. } = event {
+                let _ = response.send(agent::Approval::Allow);
+            }
+        }
+    });
     let (_keep, watch) = tokio::sync::watch::channel(false);
     let reply = agent::run(
         config(server.url.clone()),
@@ -1974,6 +2022,19 @@ async fn resume_blocks_uncertain_click_even_with_new_id() {
         json!({"message":{"content":response.to_string()},"done":true,"prompt_eval_count":31,"eval_count":8})
     });
     let (tx, rx) = mpsc::channel();
+    // Run-start Always Allow: jawab dialog persetujuan awal run (agent.run)
+    // dan catat tool-nya. Dialog ini satu-satunya Permission event; klik
+    // yang tidak pasti tetap diblokir guard resume tanpa dialog sendiri.
+    let permissions: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let seen = permissions.clone();
+    let _reviewer = std::thread::spawn(move || {
+        while let Ok(event) = rx.recv() {
+            if let Event::Permission { response, tool, .. } = event {
+                seen.lock().unwrap().push(tool);
+                let _ = response.send(agent::Approval::Allow);
+            }
+        }
+    });
     let (_stop, watch) = tokio::sync::watch::channel(false);
     let error = agent::run(
         config(server.url.clone()),
@@ -1997,9 +2058,10 @@ async fn resume_blocks_uncertain_click_even_with_new_id() {
     .unwrap_err();
     assert!(error.to_string().contains("Needs review"), "{error}");
     assert!(store.action_overview(next).unwrap().contains("denied"));
-    assert!(
-        rx.try_iter()
-            .all(|e| !matches!(e, Event::Permission { .. }))
+    assert_eq!(
+        permissions.lock().unwrap().as_slice(),
+        ["agent.run"],
+        "only the run-start approval may ask; the uncertain click is blocked by the resume guard"
     );
 }
 
@@ -2028,7 +2090,15 @@ async fn high_team_requires_plan_and_batched_evidence() {
         };
         json!({"message":{"content":content},"prompt_eval_count":42,"eval_count":1})
     });
-    let (tx, _rx) = mpsc::channel();
+    let (tx, rx) = mpsc::channel();
+    // Run-start Always Allow: jawab dialog persetujuan awal run (agent.run).
+    let _reviewer = std::thread::spawn(move || {
+        while let Ok(event) = rx.recv() {
+            if let Event::Permission { response, .. } = event {
+                let _ = response.send(agent::Approval::Allow);
+            }
+        }
+    });
     let (_keep, watch) = tokio::sync::watch::channel(false);
     let reply = agent::run(
         config(server.url.clone()),
@@ -2102,7 +2172,15 @@ async fn team_workers_run_tools_and_return_evidence() {
         };
         json!({"message":{"content":content},"prompt_eval_count":42,"eval_count":1})
     });
-    let (tx, _rx) = mpsc::channel();
+    let (tx, rx) = mpsc::channel();
+    // Run-start Always Allow: jawab dialog persetujuan awal run (agent.run).
+    let _reviewer = std::thread::spawn(move || {
+        while let Ok(event) = rx.recv() {
+            if let Event::Permission { response, .. } = event {
+                let _ = response.send(agent::Approval::Allow);
+            }
+        }
+    });
     let (_keep, watch) = tokio::sync::watch::channel(false);
     let reply = agent::run(
         config(server.url.clone()),
@@ -2161,7 +2239,15 @@ async fn no_step_cap_run_completes_after_many_tool_calls() {
         };
         json!({"message":{"content":content},"prompt_eval_count":42,"eval_count":1})
     });
-    let (tx, _rx) = mpsc::channel();
+    let (tx, rx) = mpsc::channel();
+    // Run-start Always Allow: jawab dialog persetujuan awal run (agent.run).
+    let _reviewer = std::thread::spawn(move || {
+        while let Ok(event) = rx.recv() {
+            if let Event::Permission { response, .. } = event {
+                let _ = response.send(agent::Approval::Allow);
+            }
+        }
+    });
     let (_keep, watch) = tokio::sync::watch::channel(false);
     let reply = agent::run(
         config(server.url.clone()),
@@ -2185,7 +2271,8 @@ async fn no_step_cap_run_completes_after_many_tool_calls() {
     .await
     .unwrap();
     assert_eq!(reply.content, "Read ten files");
-    assert_eq!(store.action_count(run).unwrap(), 10);
+    // 11 tindakan: persetujuan run-wide di awal + 10 panggilan tool.
+    assert_eq!(store.action_count(run).unwrap(), 11);
 }
 
 #[tokio::test]
@@ -2205,7 +2292,15 @@ async fn failed_done_reports_verified_actions_not_invented_reasons() {
         };
         json!({"message":{"content":content},"prompt_eval_count":42,"eval_count":1})
     });
-    let (tx, _rx) = mpsc::channel();
+    let (tx, rx) = mpsc::channel();
+    // Run-start Always Allow: jawab dialog persetujuan awal run (agent.run).
+    let _reviewer = std::thread::spawn(move || {
+        while let Ok(event) = rx.recv() {
+            if let Event::Permission { response, .. } = event {
+                let _ = response.send(agent::Approval::Allow);
+            }
+        }
+    });
     let (_keep, watch) = tokio::sync::watch::channel(false);
     let error = agent::run(
         config(server.url.clone()),
@@ -2457,7 +2552,9 @@ async fn last_file_write_gets_summary_without_repeated_approval() {
         "print(1)"
     );
     assert_eq!(response.content, "saved script");
-    assert_eq!(store.action_count(run).unwrap(), 1);
+    // 2 tindakan: persetujuan run-wide di awal + file.write. Satu-satunya
+    // dialog tetap satu (run-start), sesuai nama tes ini.
+    assert_eq!(store.action_count(run).unwrap(), 2);
 }
 
 #[tokio::test]

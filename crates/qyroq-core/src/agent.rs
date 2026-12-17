@@ -579,9 +579,12 @@ pub async fn perform(
         // desktop/browser yang diklasifikasikan; sisanya jatuh ke dialog di
         // bawah. Pemeriksaan replay-denied di atas sudah berjalan, jadi
         // Policy tidak pernah menghidupkan kembali aksi yang ditolak user.
+        // Persetujuan run-wide (Always Allow di awal run) melewati Policy:
+        // setelah itu tidak boleh ada lagi dialog di tengah kerja.
+        let run_wide_approved = context.task_approvals.contains(&TaskApproval::All);
         let mut policy_allow = false;
         let mut policy_class: Option<String> = None;
-        if let Some(req) = crate::policy::classify(call, &target) {
+        if !run_wide_approved && let Some(req) = crate::policy::classify(call, &target) {
             match context.policy.authorize(&req) {
                 crate::policy::Decision::Allow => policy_allow = true,
                 crate::policy::Decision::Pause { class } => policy_class = Some(class),
@@ -1875,6 +1878,59 @@ async fn execute(
     // before every model call) and the run timeout still bound the run.
     // `step` below is only a counter for the progress display.
     let mut plan_retries = 0;
+    // Approval Always Allow di awal run (perintah user 17 Des 17:25 EST):
+    // satu dialog sebelum loop, bukan per aksi di tengah kerja. Dialog di
+    // tengah kerja mencuri fokus jendela aplikasi: run 29 mengetik ke
+    // kalkulator dengan sukses, lalu dialog persetujuan desktop.press
+    // muncul di akhir dan press Enter gagal ("The approved input is not
+    // focused in the active application window"). Setelah disetujui di
+    // awal, tidak ada lagi dialog selama run ini; tombol Stop tetap jalan.
+    // Chat-only dan shared-tab sudah return lebih awal, jadi tidak kena.
+    if interactive_desktop
+        && options.access_mode != AccessMode::ReadOnly
+        && !context.task_approvals.contains(&TaskApproval::All)
+    {
+        let id = context.store.action_begin(
+            run,
+            "agent.run",
+            &serde_json::json!({"scope": "always-allow"}),
+        )?;
+        let (sender, receiver) = oneshot::channel();
+        events
+            .send(Event::Permission {
+                id,
+                tool: "agent.run".into(),
+                arguments: serde_json::json!({
+                    "task_scope": "Approve once for this whole task: the agent may open apps, read screens, type, click and press keys until the task finishes. No more approval dialogs will appear during this run.",
+                }),
+                rememberable: true,
+                response: sender,
+            })
+            .map_err(|_| "The interface is unavailable to request approval")?;
+        match receiver.await.unwrap_or(Approval::Deny) {
+            Approval::Deny => {
+                context.store.action_state(
+                    id,
+                    "denied",
+                    "Run-wide approval declined at the start",
+                )?;
+                return Err(
+                    "Task stopped: run-wide approval was declined at the start. Approve once at the start to let the agent work without asking again."
+                        .into(),
+                );
+            }
+            _ => {
+                context.store.action_state(
+                    id,
+                    "completed",
+                    "Run-wide approval granted at the start",
+                )?;
+                if !context.task_approvals.contains(&TaskApproval::All) {
+                    context.task_approvals.push(TaskApproval::All);
+                }
+            }
+        }
+    }
     for step in 0.. {
         if messages.iter().map(|m| m.content.len()).sum::<usize>() > 48 * 1024 {
             let mut tail = vec![];
