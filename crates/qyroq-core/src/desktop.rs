@@ -10,7 +10,7 @@ use std::{
 };
 use zbus::{Connection, Proxy, zvariant::OwnedObjectPath};
 
-pub const CATALOG: &str = "desktop.apps {query?,offset?}; desktop.open {app}; desktop.search {app:'Telegram',query}; desktop.inspect {app,window?,query?,offset?}; desktop.read {id}; desktop.activate {id,action?,recipient?}; desktop.type {id,text}; desktop.press {id,key:'Enter',recipient}. For Telegram searches use desktop.search directly. It opens or reuses Telegram, sets the search text, and reads exposed matches in one approval. Use exact app names and element IDs returned by desktop tools. Inspect again when the view changes. Use a separate approved action to send or post. For websites use browser tools. When accessible controls are unavailable on X11 use desktop.scan {window,expect?,vision?} with an exact title for OCR word centers, desktop.close {window} requests graceful close, desktop.click {window,x,y}, desktop.input {window,text} for a focused non-sensitive field or desktop.key {window,key} for Tab, Return, Escape, BackSpace, Left, Right, Up, Down, space. After input verify the expected visible phrase with expect. For icons or layout request vision:true only on non-sensitive windows with a vision model. An observation alone does not prove delivery. Never enter credentials.";
+pub const CATALOG: &str = "desktop.apps {query?,offset?}; desktop.open {app}; desktop.search {app:'Telegram',query}; desktop.inspect {app,window?,query?,offset?}; desktop.read {id}; desktop.activate {id,action?,recipient?}; desktop.type {id,text}; desktop.press {id,key:'Enter',recipient?}. For Telegram searches use desktop.search directly. It opens or reuses Telegram, sets the search text, and reads exposed matches in one approval. Use exact app names and element IDs returned by desktop tools. desktop.press sends a prepared draft to the named recipient; omit recipient for Enter in apps with no recipient (e.g. Calculator). Inspect again when the view changes. Use a separate approved action to send or post. For websites use browser tools. When accessible controls are unavailable on X11 use desktop.scan {window,expect?,vision?} with an exact title for OCR word centers, desktop.close {window} requests graceful close, desktop.click {window,x,y}, desktop.input {window,text} for a focused non-sensitive field or desktop.key {window,key} for Tab, Return, Escape, BackSpace, Left, Right, Up, Down, space. After input verify the expected visible phrase with expect. For icons or layout request vision:true only on non-sensitive windows with a vision model. An observation alone does not prove delivery. Never enter credentials.";
 
 const REGISTRY: &str = "org.a11y.atspi.Registry";
 const ROOT: &str = "/org/a11y/atspi/accessible/root";
@@ -833,8 +833,14 @@ impl Desktop {
                 {
                     return Err("Select an editable field and use Enter.".into());
                 }
-                let recipient = field(call, "recipient")?;
-                if recipient.len() > 256 || recipient.chars().any(char::is_control) {
+                // recipient is optional: a message send names its destination,
+                // but plain Enter in apps with no recipient (e.g. Calculator)
+                // must not fail. The draft-match check below is the real
+                // guard: press only submits text approved via desktop.type.
+                let recipient = call.arguments["recipient"].as_str().unwrap_or("");
+                if !recipient.is_empty()
+                    && (recipient.len() > 256 || recipient.chars().any(char::is_control))
+                {
                     return Err("Specify the intended recipient in the approval request.".into());
                 }
                 let Some((draft_object, draft)) = &self.draft else {
