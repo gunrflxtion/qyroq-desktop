@@ -832,8 +832,12 @@ pub async fn perform(
                     call.name.as_str(),
                     "browser.text" | "browser.network" | "browser.fields"
                 );
+            // BUG-07: the generic label hid the real cause from the model
+            // and the user, so neither could recover (try another name,
+            // wait, check desktop.apps). Keep the short label, but always
+            // append the actual error.
             let detail = if signed_browser || desktop_action {
-                "The approved application action failed.".into()
+                format!("The approved application action failed. Cause: {error}")
             } else {
                 error.to_string()
             };

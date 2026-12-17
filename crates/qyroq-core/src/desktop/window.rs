@@ -66,7 +66,25 @@ pub(super) async fn target(call: &Call) -> Result<Value> {
         pattern.push(ch);
     }
     pattern.push('$');
-    let id = xdo(&["search", "--onlyvisible", "--name", &pattern]).await?;
+    let id = match xdo(&["search", "--onlyvisible", "--name", &pattern]).await {
+        Ok(id) => id,
+        Err(_) => {
+            // BUG-07: a title miss used to fail with the generic xdotool
+            // error, so the agent could not tell a wrong guess from a
+            // missing tool. List the visible titles so it can correct
+            // the guess from desktop.apps.
+            let visible = visible_titles().await.unwrap_or_default();
+            let list = if visible.is_empty() {
+                "none".to_owned()
+            } else {
+                visible.join(", ")
+            };
+            return Err(format!(
+                "No visible window titled {title:?}. Visible windows: {list}. Use the exact title from desktop.apps."
+            )
+            .into());
+        }
+    };
     if id.parse::<u32>().is_err() || xdo(&["getwindowname", &id]).await? != title {
         return Err("Choose a unique visible window".into());
     }
@@ -87,6 +105,19 @@ pub(super) async fn target(call: &Call) -> Result<Value> {
     }
     validate_input(call, width, height)?;
     Ok(json!({"window":title,"id":id,"pid":pid,"width":width,"height":height}))
+}
+
+async fn visible_titles() -> Result<Vec<String>> {
+    let ids = xdo(&["search", "--onlyvisible", "--name", ".*"]).await?;
+    let mut titles = vec![];
+    for id in ids.lines().take(10) {
+        if let Ok(name) = xdo(&["getwindowname", id]).await
+            && !name.trim().is_empty()
+        {
+            titles.push(name);
+        }
+    }
+    Ok(titles)
 }
 
 fn validate_input(call: &Call, width: u64, height: u64) -> Result<()> {

@@ -103,10 +103,20 @@ pub(crate) fn app_matches(requested: &str, actual: &str) -> bool {
         "chrome" | "googlechrome" | "googlechromestable" | "comgooglechrome" => "chrome",
         "telegram" | "telegramdesktop" | "orgtelegramdesktop" => "telegram",
         "discord" | "comdiscordappdiscord" => "discord",
+        // BUG-07: GNOME Calculator registers as "gnome-calculator", so
+        // asking to inspect "calculator" never matched and the run died
+        // on desktop.inspect. Same shape for other common apps.
+        "calculator" | "gnomecalculator" | "orggnomecalculator" | "kcalc" | "qalculate"
+        | "qalculategtk" => "calculator",
+        "files" | "nautilus" | "orggnomenautilus" => "files",
+        "terminal" | "gnometerminal" | "orggnometerminal" | "kgx" | "console" => "terminal",
         _ => "",
     };
     (!requested.is_empty() && requested == actual)
         || (!family(&requested).is_empty() && family(&requested) == family(&actual))
+        // An app whose accessible name carries a vendor prefix
+        // ("gnome-calculator") still matches the plain name ("calculator").
+        || (requested.len() >= 4 && actual.ends_with(&requested))
 }
 
 fn field<'a>(call: &'a Call, key: &str) -> Result<&'a str> {
@@ -850,6 +860,22 @@ impl Desktop {
 #[cfg(test)]
 mod pending_tests {
     use super::*;
+
+    #[test]
+    fn app_matches_plain_names_and_vendor_prefixes() {
+        // BUG-07: GNOME Calculator registers as "gnome-calculator", so
+        // asking to inspect "calculator" never matched and the run died.
+        assert!(app_matches("calculator", "gnome-calculator"));
+        assert!(app_matches("calculator", "org.gnome.Calculator"));
+        assert!(app_matches("calculator", "Calculator"));
+        assert!(app_matches("calculator", "kcalc"));
+        assert!(app_matches("firefox", "Firefox"));
+        assert!(app_matches("firefox", "org.mozilla.firefox"));
+        assert!(app_matches("telegram", "Telegram Desktop"));
+        assert!(app_matches("files", "Nautilus"));
+        assert!(!app_matches("calculator", "firefox"));
+        assert!(!app_matches("calc", "gnome-calculator"));
+    }
 
     #[test]
     fn scan_must_match_process_and_window() {
