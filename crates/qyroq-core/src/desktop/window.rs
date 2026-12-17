@@ -23,7 +23,9 @@ use tokio::{io::AsyncReadExt, process::Command};
 async fn xdo(args: &[&str]) -> Result<String> {
     let mut command = Command::new("xdotool");
     command.args(args).env_remove("QYROQ_API_KEY");
-    let output = crate::sandbox::capture(command, 4).await?;
+    let output = crate::sandbox::capture(command, 4)
+        .await
+        .map_err(|e| format!("X11 xdotool: {e}"))?;
     if !output.status.success() {
         return Err(
             "X11 action failed. Check the exact visible window title and xdotool installation."
@@ -140,7 +142,8 @@ async fn scan(id: &str, vision: bool, sparse: bool) -> Result<(Vec<Value>, Optio
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
-        .spawn()?;
+        .spawn()
+        .map_err(|e| format!("desktop.scan: ImageMagick import: {e}"))?;
     let mut ocr = Command::new("tesseract");
     ocr.args([
         "stdin",
@@ -155,7 +158,9 @@ async fn scan(id: &str, vision: bool, sparse: bool) -> Result<(Vec<Value>, Optio
     .stdout(Stdio::piped())
     .stderr(Stdio::null())
     .kill_on_drop(true);
-    let mut child = ocr.spawn()?;
+    let mut child = ocr
+        .spawn()
+        .map_err(|e| format!("desktop.scan: tesseract: {e}"))?;
     let mut input = child.stdin.take().ok_or("Missing OCR input")?;
     let mut image = capture.stdout.take().ok_or("Capture unavailable")?;
     let mut frame = Vec::new();

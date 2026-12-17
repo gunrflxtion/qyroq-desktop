@@ -36,7 +36,7 @@ impl Store {
         }
         let connection = Connection::open(path)?;
         let version: u32 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if matches!(version, 1 | 2) {
+        if matches!(version, 1..=4) {
             let directory = path
                 .parent()
                 .ok_or("The data directory is unavailable")?
@@ -72,7 +72,7 @@ impl Store {
     fn initialize(connection: Connection) -> Result<Self> {
         connection.busy_timeout(std::time::Duration::from_secs(2))?;
         let version: u32 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version > 4 {
+        if version > 5 {
             return Err("The database was created by a newer version of Qyroq".into());
         }
         connection.execute_batch(
@@ -109,7 +109,25 @@ impl Store {
         if version < 4 {
             connection.execute("ALTER TABLE sessions ADD COLUMN profile_id INTEGER", [])?;
         }
-        connection.execute("PRAGMA user_version=4", [])?;
+        if version < 5 {
+            connection.execute_batch("PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE;")?;
+            let current: u32 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if current < 5 {
+                connection.execute_batch(
+                    "CREATE TABLE sessions_v5 (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
+                    created_at INTEGER NOT NULL DEFAULT (unixepoch()), profile_id INTEGER);
+                    INSERT INTO sessions_v5 SELECT id,title,created_at,profile_id FROM sessions;
+                    DROP TABLE sessions;
+                    ALTER TABLE sessions_v5 RENAME TO sessions;
+                    PRAGMA user_version=5;",
+                )?;
+                if connection.prepare("PRAGMA foreign_key_check")?.exists([])? {
+                    return Err("Invalid session references during migration".into());
+                }
+            }
+            connection.execute_batch("COMMIT; PRAGMA foreign_keys=ON;")?;
+        }
         Ok(Self(connection))
     }
 
@@ -229,6 +247,10 @@ impl Store {
         )?;
         transaction.execute("DELETE FROM runs WHERE session_id=?", [id])?;
         transaction.execute("DELETE FROM messages WHERE session_id=?", [id])?;
+        transaction.execute(
+            "DELETE FROM settings WHERE key=?",
+            [format!("browser:bookmarks:{id}")],
+        )?;
         transaction.execute("DELETE FROM sessions WHERE id=?", [id])?;
         transaction.commit()?;
         Ok(())
@@ -327,13 +349,38 @@ impl Store {
     }
 
     pub fn fail_run(&self, run: i64, cancelled: bool, detail: &str) -> Result<()> {
-        self.0.execute(
-            "UPDATE runs SET state=?,detail=? WHERE id=? AND state='running'",
-            params![if cancelled { "cancelled" } else { "failed" }, detail, run],
-        )?;
+        let tx = self.0.unchecked_transaction()?;
+        let changed=tx.execute("UPDATE runs SET state=?,detail=?,
+            input_tokens=COALESCE((SELECT sum(input_tokens) FROM usage WHERE run_id=runs.id),input_tokens),
+            output_tokens=COALESCE((SELECT sum(output_tokens) FROM usage WHERE run_id=runs.id),output_tokens)
+            WHERE id=? AND state='running'",params![if cancelled {"cancelled"} else {"failed"},detail,run])?;
+        if changed == 1 && !cancelled {
+            let message = if detail.contains("Action denied") {
+                "Tindakan ditolak. Tugas dihentikan.".to_owned()
+            } else {
+                format!(
+                    "Tugas berhenti. {}\n\nPeriksa hasil terakhir sebelum mencoba lagi.",
+                    detail.chars().take(512).collect::<String>()
+                )
+            };
+            tx.execute("INSERT INTO messages(session_id,role,content) SELECT session_id,'assistant',? FROM runs WHERE id=?",params![message,run])?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
+    pub fn task_history(&self, session: i64) -> Result<Vec<Message>> {
+        let mut history = self.messages(session)?;
+        // Runs and displayed turns can differ after resumes. Never send earlier
+        // instructions following a denial, cancellation or failed run.
+        let failed: i64=self.0.query_row("SELECT count(*) FROM runs WHERE session_id=? AND state IN ('failed','cancelled','interrupted')",[session],|r|r.get(0))?;
+        if failed > 0 {
+            let recent:i64=self.0.query_row("SELECT count(*) FROM runs WHERE session_id=?1 AND state='completed' AND id>(SELECT max(id) FROM runs WHERE session_id=?1 AND state IN ('failed','cancelled','interrupted'))",[session],|r|r.get(0))?;
+            let start = history.len().saturating_sub(recent as usize * 2);
+            history.drain(..start);
+        }
+        Ok(history)
+    }
     pub fn chat_status(&self, session: i64) -> Result<String> {
         use rusqlite::OptionalExtension;
         Ok(self.0.query_row(
@@ -442,6 +489,14 @@ mod tests {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, second);
         assert!(store.messages(first).unwrap().is_empty());
+        store.delete_session(second).unwrap();
+        let fresh = store.create_session().unwrap();
+        assert!(fresh > second);
+        let run = store.begin_run(fresh, "old").unwrap();
+        store.fail_run(run, false, "Action denied").unwrap();
+        store.fail_run(run, false, "duplicate").unwrap();
+        assert_eq!(store.messages(fresh).unwrap().len(), 2);
+        assert!(store.task_history(fresh).unwrap().is_empty());
     }
 
     #[test]

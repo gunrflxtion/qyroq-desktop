@@ -708,7 +708,10 @@ impl Desktop {
             let end = (offset + 40).min(installed.len());
             return Ok(json!({"running":running,"installed":&installed[offset..end],"next_offset":(end<installed.len()).then_some(end)}).to_string());
         }
-        let bus = self.connection().await?;
+        let bus = self
+            .connection()
+            .await
+            .map_err(|e| format!("{}: AT-SPI accessibility bus unavailable: {e}", call.name))?;
         if call.name == "desktop.inspect" {
             return self.inspect(&bus, call).await;
         }

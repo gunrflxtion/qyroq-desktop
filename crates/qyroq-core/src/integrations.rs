@@ -1018,7 +1018,7 @@ impl Browser {
                         None => tokio::time::sleep(Duration::from_millis(250)).await,
                     }
                 }
-                Err("Hasil X belum tersedia. Periksa sesi dan koneksi browser.".into())
+                Err("Hasil X belum menampilkan posting dengan waktu dan tautan yang valid selama 10 detik. Periksa tab pencarian.".into())
             }
             "browser.text" => {
                 self.ensure_web_page().await?;

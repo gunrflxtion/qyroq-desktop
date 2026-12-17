@@ -90,6 +90,11 @@ pub enum Action {
     Open,
     Details,
     Address(String),
+    AddressMenu,
+    CopyAddress,
+    PasteAddress,
+    Pasted(i64, Option<String>),
+    Notice(&'static str),
     Go,
     Bookmark,
     History(usize),
@@ -116,7 +121,9 @@ pub(super) struct Tab {
     pub address: String,
     history: Vec<String>,
     index: usize,
-    bookmarks: Vec<String>,
+    pub(super) bookmarks: Vec<String>,
+    address_menu: bool,
+    notice: Option<&'static str>,
     engine: Engine,
     cursor: Option<(f32, f32)>,
     pressed: Option<(f32, f32)>,
@@ -124,7 +131,11 @@ pub(super) struct Tab {
 }
 impl Tab {
     pub(super) fn adopt(&mut self, browser: Browser, url: String) {
-        *self = Self::default();
+        let bookmarks = std::mem::take(&mut self.bookmarks);
+        *self = Self {
+            bookmarks,
+            ..Self::default()
+        };
         self.engine = std::sync::Arc::new(tokio::sync::Mutex::new(Some(browser)));
         self.visit(url);
     }
@@ -137,6 +148,7 @@ impl Tab {
             }
             self.index = self.history.len() - 1;
         }
+        self.notice = None;
         self.address = url;
         self.agent = false;
         self.active = true;
@@ -200,43 +212,54 @@ impl App {
         let ready = !self.page_loading && self.tasks.is_empty() && !self.browser_connecting;
         let current = web.history.get(web.index);
         use crate::icons::{self, Icon};
-        let nav = |icon: Icon, index: Option<usize>| {
+        let nav = |icon: Icon, index: Option<usize>, reason| {
+            let action = if !ready {
+                Action::Notice("Tunggu proses aktif selesai.")
+            } else if let Some(i) = index.filter(|i| *i < web.history.len()) {
+                Action::History(i)
+            } else {
+                Action::Notice(reason)
+            };
             button(icons::view(icon).width(16).height(16))
                 .style(theme::quiet)
-                .on_press_maybe(
-                    index
-                        .filter(|i| ready && *i < web.history.len())
-                        .map(|i| Message::Browser(Action::History(i))),
-                )
+                .on_press(Message::Browser(action))
         };
         let bar = row![
             nav(
                 Icon::NavBack,
-                if web.agent {
-                    Some(web.index)
-                } else {
-                    web.index.checked_sub(1)
-                }
+                web.index.checked_sub(1),
+                "Tidak ada halaman sebelumnya."
             ),
-            nav(Icon::NavForward, Some(web.index + 1)),
-            nav(Icon::Reload, (!web.agent).then_some(web.index)),
+            nav(
+                Icon::NavForward,
+                Some(web.index + 1),
+                "Tidak ada halaman berikutnya."
+            ),
+            nav(
+                Icon::Reload,
+                (!web.agent).then_some(web.index),
+                "Buka halaman terlebih dahulu."
+            ),
             container(
                 row![
                     button(icons::view(Icon::Browser).width(13).height(13))
                         .padding([3, 6])
                         .style(theme::quiet)
                         .on_press(Message::Browser(Action::Details)),
-                    text_input("Enter URL", &web.address)
-                        .size(13)
-                        .padding(4)
-                        .style(|t, state| {
-                            let mut style = theme::input(t, state);
-                            style.border.width = 0.;
-                            style.background = iced::Color::TRANSPARENT.into();
-                            style
-                        })
-                        .on_input(|v| Message::Browser(Action::Address(v)))
-                        .on_submit_maybe(ready.then_some(Message::Browser(Action::Go))),
+                    iced::widget::mouse_area(
+                        text_input("Enter URL", &web.address)
+                            .size(13)
+                            .padding(4)
+                            .style(|t, state| {
+                                let mut style = theme::input(t, state);
+                                style.border.width = 0.;
+                                style.background = iced::Color::TRANSPARENT.into();
+                                style
+                            })
+                            .on_input(|v| Message::Browser(Action::Address(v)))
+                            .on_submit(Message::Browser(Action::Go))
+                    )
+                    .on_right_press(Message::Browser(Action::AddressMenu)),
                 ]
                 .align_y(iced::alignment::Vertical::Center)
             )
@@ -256,10 +279,7 @@ impl App {
             } else {
                 theme::quiet
             })
-            .on_press_maybe(
-                (ready && !web.agent && current.is_some())
-                    .then_some(Message::Browser(Action::Bookmark))
-            )
+            .on_press(Message::Browser(Action::Bookmark))
         ]
         .spacing(2)
         .padding([6, 8])
@@ -333,11 +353,20 @@ impl App {
                 .into(),
         };
         container(
-            container(column![bar, main])
-                .style(theme::panel)
-                .clip(true)
-                .height(Length::Fill)
-                .width(Length::Fill),
+            container(column![
+                bar,
+                web.address_menu.then(|| row![
+                    button("Copy").on_press(Message::Browser(Action::CopyAddress)),
+                    button("Paste").on_press(Message::Browser(Action::PasteAddress))
+                ]
+                .spacing(6)),
+                web.notice.map(|notice| text(notice).size(12)),
+                main
+            ])
+            .style(theme::panel)
+            .clip(true)
+            .height(Length::Fill)
+            .width(Length::Fill),
         )
         .padding([0, 18])
         .height(Length::Fill)
@@ -818,14 +847,44 @@ impl App {
             }
             Action::Open => self.switch_tab(super::ToolTab::Browser),
             Action::Details => self.web.details = !self.web.details,
+            Action::Notice(reason) => self.web.notice = Some(reason),
+            Action::AddressMenu => self.web.address_menu = !self.web.address_menu,
+            Action::CopyAddress => {
+                self.web.address_menu = false;
+                if self.web.address.is_empty() {
+                    self.web.notice = Some("Alamat masih kosong.");
+                } else {
+                    return iced::clipboard::write(self.web.address.clone());
+                }
+            }
+            Action::PasteAddress => {
+                self.web.address_menu = false;
+                return Task::perform(super::update::read_clipboard(), move |value| {
+                    Message::Browser(Action::Pasted(id, value))
+                });
+            }
+            Action::Pasted(session, value) => {
+                if session == id && self.web.active {
+                    if let Some(value) = value.filter(|v| v.len() <= 4096 && !v.trim().is_empty()) {
+                        return self.update_browser(Action::Address(value.trim().to_owned()));
+                    }
+                    self.web.notice = Some("Clipboard kosong atau alamat terlalu panjang.");
+                }
+            }
             Action::Address(value) => {
+                self.web.notice = None;
+                self.web.address_menu = false;
                 if value.len() <= 4096 {
                     self.web.address = value;
                 }
             }
             Action::Go => {
                 let input = self.web.address.trim();
+                if !available {
+                    return self.update_browser(Action::Notice("Tunggu proses aktif selesai."));
+                }
                 if input.is_empty() {
+                    self.web.notice = Some("Masukkan alamat situs.");
                     return Task::none();
                 }
                 let url = if input.contains("://") {
@@ -836,12 +895,38 @@ impl App {
                 return self.update_browser(Action::Read(url));
             }
             Action::Bookmark => {
-                if let Some(url) = self.web.history.get(self.web.index) {
-                    if self.web.bookmarks.contains(url) {
-                        self.web.bookmarks.retain(|v| v != url)
-                    } else if self.web.bookmarks.len() < 32 {
-                        self.web.bookmarks.push(url.clone())
-                    }
+                let Some(url) = self
+                    .web
+                    .history
+                    .get(self.web.index)
+                    .filter(|_| !self.web.agent)
+                else {
+                    return self
+                        .update_browser(Action::Notice("Buka halaman sebelum menyimpan markah."));
+                };
+                let mut bookmarks = self.web.bookmarks.clone();
+                let removed = bookmarks.contains(url);
+                if removed {
+                    bookmarks.retain(|v| v != url);
+                } else if bookmarks.len() < 32 {
+                    bookmarks.push(url.clone());
+                } else {
+                    return self.update_browser(Action::Notice("Daftar markah penuh."));
+                }
+                if let Ok(value) = serde_json::to_string(&bookmarks)
+                    && self
+                        .store
+                        .set_setting(&format!("browser:bookmarks:{id}"), &value)
+                        .is_ok()
+                {
+                    self.web.bookmarks = bookmarks;
+                    self.web.notice = Some(if removed {
+                        "Markah dihapus."
+                    } else {
+                        "Markah tersimpan."
+                    });
+                } else {
+                    self.web.notice = Some("Markah gagal disimpan.");
                 }
             }
             Action::History(i) => {

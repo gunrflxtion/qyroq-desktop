@@ -8,7 +8,11 @@ pub struct Columns {
 }
 pub fn columns(width: f32, left_open: bool, right_open: bool, settings: bool) -> Columns {
     let mut tree = TaffyTree::<()>::new();
-    let left = if settings || left_open { 220. } else { 52. };
+    let left = if settings || (left_open && (!right_open || width >= 1000.)) {
+        220.
+    } else {
+        52.
+    };
     let right = if right_open && !settings { 260. } else { 0. };
     let make = |width: Dimension, grow: f32| Style {
         size: Size {
@@ -69,6 +73,9 @@ mod tests {
             assert_eq!(c.left, if l { 220. } else { 52. });
             assert_eq!(c.right, if r { 260. } else { 0. });
             assert_eq!(c.left + c.center + c.right, 1280.);
+        }
+        for width in [920., 999., 1000., 1024.] {
+            assert!(columns(width, true, true, false).center >= 520.);
         }
         let c = columns(1280., false, true, true);
         assert_eq!(c.left, 220.);

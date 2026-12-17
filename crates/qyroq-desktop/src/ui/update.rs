@@ -129,9 +129,13 @@ impl App {
                             let _ = self.refresh_choices();
                         }
                         self.drafts.remove(&id);
+                        self.status = format!("Agent {id} dihapus.");
                     }
                     Err(e) => self.status = e.to_string(),
                 }
+            }
+            Message::DeleteAgent(_) => {
+                self.status = "Hentikan tugas aktif sebelum menghapus agen.".into()
             }
             Message::RenameAgent(id) => {
                 self.agent_menu = None;
@@ -1406,11 +1410,17 @@ impl App {
                     Attachment::Document(document) => {
                         let id = documents.len();
                         let kind = if document.zip { "zip" } else { "text" };
-                        prompt.push_str(&format!("\n<attached-file id={id} kind={kind}>Use attachment.read with id {id}.</attached-file>"));
+                        let label = serde_json::to_string(&format!(
+                            "{name} · {} · {} bytes",
+                            kind.to_uppercase(),
+                            document.byte_len()
+                        ))?;
+                        prompt.push_str(&format!("\n<attached-file id={id} kind={kind}>Use attachment.read with id {id}.</attached-file> {label}"));
                         documents.push(document);
                     }
                     Attachment::Text(content) => prompt.push_str(&format!(
-                        "\n\n<attached-file path={path:?}>\n{content}\n</attached-file>"
+                        "\n\n<attached-file path={path:?}>\n{content}\n</attached-file> {}",
+                        serde_json::to_string(&format!("{name} · TEXT · {} bytes", content.len()))?
                     )),
                     Attachment::Image(image) => {
                         if images.len() == vision::MAX_IMAGES {
@@ -1425,7 +1435,7 @@ impl App {
             if prompt.len() > 32768 {
                 return Err("Message and attachments exceed 32 KiB".into());
             }
-            let mut context = self.store.messages(self.session)?;
+            let mut context = self.store.task_history(self.session)?;
             if resume.is_some()
                 && context
                     .last()
@@ -1677,7 +1687,21 @@ impl App {
                         }
                         task.permission = Some(PendingApproval {
                             id,
-                            title: format!("Approve {tool}"),
+                            title: format!(
+                                "Approve {tool} · Task #{} · {}",
+                                task.run,
+                                self.store
+                                    .last_user_message(session)
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or_default()
+                                    .lines()
+                                    .next()
+                                    .unwrap_or_default()
+                                    .chars()
+                                    .take(96)
+                                    .collect::<String>()
+                            ),
                             scope,
                             details: serde_json::to_string_pretty(&arguments).unwrap_or_default(),
                             rememberable,
@@ -1692,11 +1716,11 @@ impl App {
                 }
             }
         }
-        if finished.is_empty() {
-            return Task::none();
-        }
         if approval {
             self.switch_tab(ToolTab::Chat);
+        }
+        if finished.is_empty() {
+            return Task::none();
         }
         for (session, result) in finished {
             self.tasks.remove(&session);
@@ -1749,6 +1773,12 @@ impl App {
             ToolTab::Browser => {
                 self.show_workspace_panel(WorkspacePanel::Chat);
                 if !self.tabs.contains(&tab) {
+                    self.web.bookmarks = self
+                        .store
+                        .setting(&format!("browser:bookmarks:{}", self.session), "[]")
+                        .ok()
+                        .and_then(|v| serde_json::from_str(&v).ok())
+                        .unwrap_or_default();
                     self.tabs.push(tab);
                 }
 
@@ -1933,7 +1963,7 @@ async fn hybrid_setup(
     run.await.map_err(|e: qyroq_core::Error| e.to_string())
 }
 
-async fn read_clipboard() -> Option<String> {
+pub(super) async fn read_clipboard() -> Option<String> {
     tokio::task::spawn_blocking(|| {
         arboard::Clipboard::new()
             .and_then(|mut clipboard| clipboard.get_text())

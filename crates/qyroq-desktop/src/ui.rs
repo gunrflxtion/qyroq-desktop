@@ -311,13 +311,36 @@ struct Bubble {
     raw: String,
     reasoning: String,
     expanded: bool,
+    files: Vec<String>,
     formatted: Option<markdown::Content>,
     selecting: bool,
 }
 impl Bubble {
     fn new(message: ChatMessage) -> Self {
         let (reasoning, content) = split_reasoning(&message.content);
+        let mut files = Vec::new();
+        let content = if message.role == "user"
+            && let Some((body, attachments)) = content.split_once("\n<attached-file ")
+        {
+            for line in attachments.lines() {
+                if let Some((tag, label)) = line.split_once("</attached-file>") {
+                    files.push(
+                        serde_json::from_str::<String>(label.trim()).unwrap_or_else(|_| {
+                            if tag.contains("kind=zip") {
+                                "ZIP".into()
+                            } else {
+                                "Text".into()
+                            }
+                        }),
+                    );
+                }
+            }
+            if files.is_empty() { content } else { body }
+        } else {
+            content
+        };
         Self {
+            files,
             formatted: (message.role == "assistant").then(|| markdown::Content::parse(content)),
             selecting: message.role != "assistant",
             role: message.role,
@@ -1215,6 +1238,9 @@ mod tests {
         assert_eq!(remaining.len(), 1);
         assert!(remaining[0].title.starts_with("Agent "));
         assert_eq!(app.session, remaining[0].id);
+        assert!(app.session > third);
+        assert!(!app.drafts.contains_key(&first));
+        assert!(app.status.contains("dihapus"));
         assert!(app.store.messages(app.session).unwrap().is_empty());
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
@@ -1383,6 +1409,9 @@ mod tests {
             role: "user".into(),
             content: "hi there".into(),
         });
+        let attached=Bubble::new(ChatMessage{role:"user".into(),content:"Analyze\n<attached-file id=0 kind=zip>Use attachment.read with id 0.</attached-file> \"test.zip · ZIP · 12 bytes\"".into()});
+        assert_eq!(attached.raw, "Analyze");
+        assert_eq!(attached.files, ["test.zip · ZIP · 12 bytes"]);
         assert!(user.selecting);
         assert_eq!(user.raw, "hi there");
         assert_eq!(user.editor.text(), "hi there");

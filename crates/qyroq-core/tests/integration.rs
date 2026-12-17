@@ -858,6 +858,22 @@ async fn permission_denial_never_executes_write() {
     assert!(result.contains("declined"));
     assert!(!f.work.join("denied.txt").exists());
     assert!(context.store.journal(run).unwrap()[0].contains("denied"));
+    let session = context.store.session_for_run(run).unwrap();
+    context.store.fail_run(run, false, "Action denied").unwrap();
+    assert!(context.store.task_history(session).unwrap().is_empty());
+    let next = context.store.begin_run(session, "open firefox").unwrap();
+    let mut next_context = f.context(next);
+    let denied = agent::perform(
+        &mut next_context,
+        &call("file.write", json!({"path":"denied.txt","content":"bad"})),
+        true,
+        true,
+        &send,
+    )
+    .await
+    .unwrap_err();
+    assert!(denied.to_string().contains("denied"));
+    assert!(!f.work.join("denied.txt").exists());
 }
 
 #[tokio::test(flavor = "current_thread")]

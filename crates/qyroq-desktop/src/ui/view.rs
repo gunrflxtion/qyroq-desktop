@@ -211,7 +211,7 @@ impl App {
     }
     fn rail(&self, width: f32) -> Element<'_, Message> {
         let settings = self.route != Route::Chat;
-        let compact = !settings && !self.left;
+        let compact = !settings && width <= 52.;
         let mut top = column![].spacing(8);
         if settings {
             top = top
@@ -538,17 +538,26 @@ impl App {
                     .on_press(Message::CopyBubble(index));
                 let bubble_body = column![
                     container(
-                        container(body)
-                            .padding([12, 16])
-                            .max_width(
-                                ((self.width
-                                    - if self.left { 220. } else { 52. }
-                                    - if self.right { 260. } else { 0. })
-                                .min(760.)
-                                    * 0.65)
-                                    .max(220.),
-                            )
-                            .style(theme::panel),
+                        container(bubble.files.iter().fold(
+                            column![body].spacing(6),
+                            |col, file| {
+                                col.push(
+                                    container(text(file).size(12))
+                                        .padding([5, 8])
+                                        .style(theme::panel),
+                                )
+                            }
+                        ))
+                        .padding([12, 16])
+                        .max_width(
+                            ((self.width
+                                - if self.left { 220. } else { 52. }
+                                - if self.right { 260. } else { 0. })
+                            .min(760.)
+                                * 0.65)
+                                .max(220.),
+                        )
+                        .style(theme::panel),
                     )
                     .align_right(Length::Fill),
                     row![Space::new().width(Length::Fill), copy],
@@ -692,13 +701,27 @@ impl App {
                 "Ready" | "Completed" | "Settings saved" | "Provider selected"
             )
             && !self.status.starts_with("Connected")
+            && !self.bubbles.last().is_some_and(|b| {
+                b.role == "assistant"
+                    && (b.raw.starts_with("Tugas berhenti.")
+                        || b.raw.starts_with("Tindakan ditolak."))
+                    && !self.status.is_empty()
+                    && (b.raw.contains(self.status.as_str())
+                        || (b.raw.starts_with("Tindakan ditolak.")
+                            && self.status.contains("Action denied")))
+            })
         {
-            let mut notice = column![
-                text(&self.status)
-                    .size(12)
-                    .color(Color::from_rgb8(248, 81, 73))
-            ]
-            .spacing(8);
+            let mut notice =
+                column![
+                    text(&self.status)
+                        .size(12)
+                        .color(if self.status.ends_with(" dihapus.") {
+                            t.secondary
+                        } else {
+                            Color::from_rgb8(248, 81, 73)
+                        })
+                ]
+                .spacing(8);
             if self.can_resume {
                 notice = notice.push(
                     button("Resume task")
@@ -756,9 +779,13 @@ impl App {
             .take(if center < 600. { 7 } else { 18 })
             .collect::<String>();
         let available = (center - 44.).min(760.) - 24.;
-        let compact = available < 504.;
-        let access_width = 90.;
-        let choice_width = 110.;
+        let compact = available < 416.;
+        let access_width = if available < 504. { 76. } else { 90. };
+        let choice_width = if available < 504. {
+            ((available - 262.) / 2.).clamp(76., 110.)
+        } else {
+            110.
+        };
         let left_controls = row![
             icon_button(Icon::Attach, Message::Attach)
                 .padding(3)

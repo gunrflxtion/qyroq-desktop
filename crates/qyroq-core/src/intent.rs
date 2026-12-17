@@ -2,6 +2,14 @@
 // Ambiguous follow-ups retain context and the existing permission checks.
 pub fn chat_only(prompt: &str) -> bool {
     let lower = prompt.trim().to_lowercase();
+    let lower = lower.as_str();
+    let lower = lower
+        .strip_prefix("oke")
+        .or_else(|| lower.strip_prefix("ok"))
+        .filter(|s| s.starts_with([' ', ',', '.', '!', ':', '\n']))
+        .map(|s| s.trim_start_matches([' ', ',', '.', '!', ':', '\n']))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(lower);
     if lower.starts_with("/chat ")
         || lower.starts_with("chat only:")
         || lower.starts_with("hanya chat:")
@@ -151,6 +159,12 @@ pub fn chat_only(prompt: &str) -> bool {
 
 #[test]
 fn routes_by_intent() {
+    for t in [
+        "ok cari info tentang eth dan buatkan pdf",
+        "oke, buka firefox masuk ke x lalu cari airdrop terbaru",
+    ] {
+        assert!(!chat_only(t));
+    }
     for prompt in [
         "ok siap",
         "iya saya udah tau",

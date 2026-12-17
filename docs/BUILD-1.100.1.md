@@ -2,6 +2,23 @@
 
 Both packages use the optimized release profile and locked dependencies. Check the downloads against [SHA256SUMS](../dist/SHA256SUMS). The Windows package remains an unsigned preview.
 
+## Linux 0.3.33-5 · PC report follow-up
+
+The executable extracted from linux.zip matched the release binary. Its SHA-256 is `8025aa2238762985557b5610bb0231d55947b91bf4dfe631b5bd6907a4075b78`. The Windows download is unchanged. The Linux database moves to schema 5. A local upgrade from revision 4 retained synthetic chat history, passed the foreign key check and created a v4 backup. Close Qyroq and restore the matching backup before downgrading.
+
+Formatting and Clippy passed. The workspace passed 142 tests with three ignored (two live SubQ suites and one systemd test). Offline cargo audit returned ten warnings. The cargo deny license check failed.
+
+| Report | Evidence from the Linux test environment |
+| --- | --- |
+| BUG-01 | The last agent was replaced with a higher ID, an empty history and no retained draft in the UI test. |
+| BUG-02–04 | In a simulated provider GUI test, run 2 recorded one denied write. Run 3 received the new task without the old request. The provider deliberately replayed the same write and the runtime rejected it before approval. Neither attempt created the file. Both runs ended in failed state with a final message and 100 input / 20 output fixture tokens each. The guard compares journal arguments and excludes redacted calls and run-local skill IDs. It cannot guarantee detection of every equivalent action. |
+| BUG-05–07, 14 | The X search path records its phases and can request the named browser after a private navigation failure. A synthetic DOM test checked valid links, missing results, login and wrong-page states three times. Firefox, the real X account and the PC desktop were unavailable. The local results do not prove end-to-end recovery. |
+| BUG-08–09 | A synthetic sparse ZIP of 1,000,000,120 bytes passed directory indexing and a cross-entry search found the marker at byte 1,000,000,000. The application streams reads and returns bounded previews. Expanded content is limited to 1 GiB. The file card test covered new ZIP metadata. Old entries without metadata can only show their type. |
+| BUG-10–11 | The packaged app kept a single toolbar row at 1000 × 720. Local Chromium tests passed navigation, click, drag, scroll, bookmark storage, back, forward, reload and URL copy/paste. |
+| BUG-12–13 | Intent tests include Indonesian commands prefixed with ok and oke. Restored Markdown passed the GUI check. Tone and refusal accuracy still require live model evaluation. |
+
+T0–T19 were not rerun on the user's PC. The results here are local regression tests only.
+
 ## Chat update · 0.3.33-4
 
 The packaged [Linux app](screenshots/chat-linux.png) and [Windows executable under Wine 10](screenshots/chat-windows.png) displayed the same restored Indonesian report with bold folder names and two lists. The previous Windows executable displayed Markdown delimiters on that fixture. Both new screenshots passed OCR checks and visual review. Run `python3 scripts/smoke-chat.py` on Linux with Xvfb, xdotool, Pillow, ImageMagick and Tesseract. The test uses synthetic history without a live provider.

@@ -10,7 +10,7 @@ use std::{
 };
 use zip::ZipArchive;
 
-pub const LIMIT: u64 = 512 * 1024 * 1024;
+pub const LIMIT: u64 = 1024 * 1024 * 1024;
 const PAGE: u64 = 4096;
 #[derive(Debug, Clone)]
 pub struct Document {
@@ -49,7 +49,7 @@ impl Document {
     pub fn new(file: File, zip: bool) -> Result<Self> {
         let m = file.metadata()?;
         if !m.is_file() || m.len() > LIMIT {
-            return Err("Maximum document size is 512 MiB".into());
+            return Err("Maximum document size is 1 GiB".into());
         }
         Ok(Self {
             file: Arc::new(file),
@@ -67,6 +67,9 @@ impl Document {
             source: self,
             pos: 0,
         })
+    }
+    pub fn byte_len(&self) -> u64 {
+        self.len
     }
     pub fn skills(&self) -> Result<BTreeMap<String, String>> {
         if !self.zip {
@@ -101,24 +104,69 @@ impl Document {
             }
             return read_or_find(f, offset, size, args);
         }
-        let mut names = vec![];
-        let mut bytes = 0;
-        for name in archive.file_names().skip(offset as usize) {
-            let name = name?;
-            if name.len() > 1024 {
-                return Err("ZIP entry name too long".into());
+        // Scan within the archive. Never materialize entry paths in the workspace.
+        {
+            let query = args.get("query").and_then(Value::as_str);
+            let mut expanded = 0u64;
+            let mut index = Vec::new();
+            let mut budget = 5600usize;
+            let mut matched = 0;
+            let mut next = None;
+            for i in 0..archive.len() {
+                let mut f = archive.by_index(i)?;
+                if f.is_dir() {
+                    continue;
+                }
+                if !f.is_file()
+                    || f.enclosed_name().is_none()
+                    || f.encrypted()
+                    || f.name()?.len() > 1024
+                {
+                    return Err("Unsupported ZIP member".into());
+                }
+                let size = f.size();
+                expanded = expanded
+                    .checked_add(size)
+                    .filter(|n| *n <= LIMIT)
+                    .ok_or("ZIP exceeds 1 GiB expanded")?;
+                if (i as u64) < offset {
+                    continue;
+                }
+                let mut item = json!({"entry":f.name()?,"bytes":size});
+                if query.is_some() {
+                    let hits: Value =
+                        serde_json::from_str(&read_or_find(f.by_ref().take(size), 0, size, args)?)?;
+                    if hits["match_offsets"].as_array().is_none_or(Vec::is_empty) {
+                        continue;
+                    }
+                    item["matches"] = hits["match_offsets"].clone();
+                } else if budget > 0 {
+                    let mut sample = Vec::new();
+                    f.by_ref().take(384).read_to_end(&mut sample)?;
+                    if !sample.contains(&0) {
+                        item["preview"] =
+                            Value::String(String::from_utf8_lossy(&sample).into_owned());
+                    }
+                }
+                matched += 1;
+                let cost = item.to_string().len() + 1;
+                if cost <= budget && next.is_none() {
+                    budget -= cost;
+                    index.push(item);
+                } else {
+                    next.get_or_insert(i);
+                }
             }
-            bytes += serde_json::to_string(&name)?.len() + 1;
-            if bytes > 6000 || names.len() == 100 {
-                break;
-            }
-            names.push(name);
+            Ok(json!({
+                "entries":index,
+                "expanded_bytes":expanded,
+                "members":archive.len(),
+                "matched":matched,
+                "omitted":matched-index.len(),
+                "next_offset":next
+            })
+            .to_string())
         }
-        let next = offset.saturating_add(names.len() as u64);
-        Ok(
-            json!({"entries":names,"next_offset":(next<archive.len() as u64).then_some(next)})
-                .to_string(),
-        )
     }
 }
 
@@ -265,6 +313,30 @@ mod tests {
             .unwrap();
         writer.write_all(text.as_bytes()).unwrap();
         writer.finish().unwrap()
+    }
+    #[test]
+    fn zip_index_and_search() {
+        let path = std::env::temp_dir().join(format!("qyroq-zip-{}", std::process::id()));
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        file.write_all(bundle("nested/a.txt", &format!("{}needle", "a".repeat(9000))).get_ref())
+            .unwrap();
+        let doc = Document::new(file.try_clone().unwrap(), true).unwrap();
+        assert!(doc.page(&json!({})).unwrap().contains("nested/a.txt"));
+        assert!(
+            doc.page(&json!({"query":"needle"}))
+                .unwrap()
+                .contains("9000")
+        );
+        file.set_len(LIMIT).unwrap();
+        assert!(Document::new(file.try_clone().unwrap(), true).is_ok());
+        file.set_len(LIMIT + 1).unwrap();
+        assert!(Document::new(file, true).is_err());
     }
     #[test]
     fn import_only_safe_markdown() {
