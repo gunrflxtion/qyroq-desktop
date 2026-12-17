@@ -1,15 +1,10 @@
-use crate::{
-    Result,
-    persistence::digest,
-    store::Store,
-    tools::{Call, safe_open},
-};
+#[cfg(unix)]
+use crate::tools::safe_open;
+use crate::{Result, persistence::digest, store::Store, tools::Call};
 use rusqlite::{OptionalExtension, params};
 use serde_json::json;
 use std::{
-    ffi::CString,
     io::{Read, Seek, SeekFrom, Write},
-    os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::Path,
 };
 
@@ -54,7 +49,7 @@ pub fn list(store: &Store, workspace: &Path, session: i64) -> Result<Vec<Checkpo
          JOIN runs r ON r.id=a.run_id
          JOIN run_workspaces w ON w.run_id=r.id
          WHERE r.session_id=?1 AND w.scope=?2
-           AND a.tool IN ('file.write','file.patch')
+           AND a.tool IN ('file.write','file.patch','report.pdf')
            AND a.state IN ('completed','uncertain') AND b.written_hash!=''
          ORDER BY a.id DESC LIMIT 100",
     )?;
@@ -81,7 +76,7 @@ pub fn restore(store: &Store, workspace: &Path, session: i64, checkpoint: i64) -
             "SELECT a.run_id FROM actions a JOIN runs r ON r.id=a.run_id
          JOIN backups b ON b.action_id=a.id JOIN run_workspaces w ON w.run_id=r.id
          WHERE a.id=?1 AND r.session_id=?2 AND w.scope=?3
-           AND a.tool IN ('file.write','file.patch')
+           AND a.tool IN ('file.write','file.patch','report.pdf')
            AND a.state IN ('completed','uncertain') AND b.written_hash!=''
            AND NOT EXISTS (
                SELECT 1 FROM runs active JOIN run_workspaces aw ON aw.run_id=active.id
@@ -124,6 +119,16 @@ pub(crate) fn restore_file(
 ) -> Result<String> {
     let (path, original, hash) =
         store.backup(id, workspace.to_str().ok_or("Invalid workspace path")?)?;
+    #[cfg(windows)]
+    let mut file = crate::win::open(
+        workspace,
+        Path::new(&path),
+        original.is_some(),
+        false,
+        false,
+        original.is_none(),
+    )?;
+    #[cfg(unix)]
     let mut file = safe_open(workspace, &path, original.is_some(), false)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
@@ -145,29 +150,42 @@ pub(crate) fn restore_file(
         file.sync_all()?;
         Ok(format!("Restored {path}"))
     } else {
-        let relative = Path::new(&path);
-        let parent = relative
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let directory = safe_open(
-            workspace,
-            parent.to_str().ok_or("Invalid parent path")?,
-            false,
-            false,
-        )?;
-        let name = relative.file_name().ok_or("Missing file name")?;
-        let sibling = std::fs::symlink_metadata(
-            std::path::PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd())).join(name),
-        )?;
-        if (sibling.dev(), sibling.ino()) != (metadata.dev(), metadata.ino()) {
-            return Err("File changed while restoring. Restore was blocked.".into());
+        #[cfg(windows)]
+        {
+            crate::win::remove_checked(&file)?;
+            Ok(format!("Removed file created by the agent: {path}"))
         }
-        let filename = CString::new(name.as_encoded_bytes())?;
-        if unsafe { libc::unlinkat(directory.as_raw_fd(), filename.as_ptr(), 0) } < 0 {
-            return Err(std::io::Error::last_os_error().into());
+        #[cfg(unix)]
+        {
+            use std::{
+                ffi::CString,
+                os::{fd::AsRawFd, unix::fs::MetadataExt},
+            };
+            let relative = Path::new(&path);
+            let parent = relative
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let directory = safe_open(
+                workspace,
+                parent.to_str().ok_or("Invalid parent path")?,
+                false,
+                false,
+            )?;
+            let name = relative.file_name().ok_or("Missing file name")?;
+            let sibling = std::fs::symlink_metadata(
+                std::path::PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()))
+                    .join(name),
+            )?;
+            if (sibling.dev(), sibling.ino()) != (metadata.dev(), metadata.ino()) {
+                return Err("File changed while restoring. Restore was blocked.".into());
+            }
+            let filename = CString::new(name.as_encoded_bytes())?;
+            if unsafe { libc::unlinkat(directory.as_raw_fd(), filename.as_ptr(), 0) } < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            directory.sync_all()?;
+            Ok(format!("Removed file created by the agent: {path}"))
         }
-        directory.sync_all()?;
-        Ok(format!("Removed file created by the agent: {path}"))
     }
 }

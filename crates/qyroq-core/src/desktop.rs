@@ -1,3 +1,5 @@
+pub(crate) mod routines;
+mod window;
 use crate::{Result, tools::Call};
 use serde_json::{Value, json};
 use std::{
@@ -8,7 +10,7 @@ use std::{
 };
 use zbus::{Connection, Proxy, zvariant::OwnedObjectPath};
 
-pub const CATALOG: &str = "desktop.apps {query?}; desktop.open {app}; desktop.search {app:'Telegram',query}; desktop.inspect {app,window?,query?,offset?}; desktop.read {id}; desktop.activate {id,action?,recipient?}; desktop.type {id,text}; desktop.press {id,key:'Enter',recipient}. For Telegram searches use desktop.search directly. It opens or reuses Telegram, sets the search text, and reads exposed matches in one approval. Use exact app names and element IDs returned by desktop tools. Inspect again when the view changes. Use a separate approved action to send or post. For websites use browser tools.";
+pub const CATALOG: &str = "desktop.apps {query?,offset?}; desktop.open {app}; desktop.search {app:'Telegram',query}; desktop.inspect {app,window?,query?,offset?}; desktop.read {id}; desktop.activate {id,action?,recipient?}; desktop.type {id,text}; desktop.press {id,key:'Enter',recipient}. For Telegram searches use desktop.search directly. It opens or reuses Telegram, sets the search text, and reads exposed matches in one approval. Use exact app names and element IDs returned by desktop tools. Inspect again when the view changes. Use a separate approved action to send or post. For websites use browser tools. When accessible controls are unavailable on X11 use desktop.scan {window,expect?,vision?} with an exact title for OCR word centers, desktop.close {window} requests graceful close, desktop.click {window,x,y}, desktop.input {window,text} for a focused non-sensitive field or desktop.key {window,key} for Tab, Return, Escape, BackSpace, Left, Right, Up, Down, space. After input verify the expected visible phrase with expect. For icons or layout request vision:true only on non-sensitive windows with a vision model. An observation alone does not prove delivery. Never enter credentials.";
 
 const REGISTRY: &str = "org.a11y.atspi.Registry";
 const ROOT: &str = "/org/a11y/atspi/accessible/root";
@@ -27,12 +29,26 @@ type Reference = (String, OwnedObjectPath);
 
 #[derive(Default)]
 pub struct Desktop {
+    pub(crate) screenshot: Option<crate::provider::vision::ImageInput>,
+    saved_id: Option<u64>,
+    approved_window: Option<Value>,
+    pending_windows: HashMap<(u64, u64), String>,
     bus: Option<Connection>,
     app: Option<Reference>,
     nodes: HashMap<u64, Target>,
     next_id: u64,
+    pub(crate) refresh_app: Option<String>,
     draft: Option<(Reference, String)>,
 }
+
+#[derive(Debug)]
+pub(crate) struct TargetChanged;
+impl std::fmt::Display for TargetChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Target changed before dispatch. No action ran. Inspect again and verify the intended recipient before selecting a fresh ID.")
+    }
+}
+impl std::error::Error for TargetChanged {}
 
 struct Target {
     object: Reference,
@@ -108,6 +124,11 @@ fn node_id(call: &Call) -> Result<u64> {
 
 fn launchers(app: &str) -> Vec<String> {
     match app.to_ascii_lowercase().as_str() {
+        "calculator" | "kalkulator" => vec![
+            "org.gnome.Calculator.desktop".into(),
+            "mate-calc.desktop".into(),
+            "galculator.desktop".into(),
+        ],
         "telegram" | "telegramdesktop" => vec![
             "org.telegram.desktop.desktop".into(),
             "telegramdesktop.desktop".into(),
@@ -183,6 +204,19 @@ pub(crate) fn launch_request(prompt: &str) -> Option<Call> {
         return None;
     }
     let app = app.trim();
+    let app = match app.split_once(' ') {
+        Some((prefix, rest))
+            if prefix.eq_ignore_ascii_case("aplikasi") || prefix.eq_ignore_ascii_case("app") =>
+        {
+            rest.trim()
+        }
+        _ => app,
+    };
+    let app = if app.eq_ignore_ascii_case("crome") {
+        "Chrome"
+    } else {
+        app
+    };
     let app = if launchers(app).is_empty() {
         let mut matches = available_launchers(&app.to_lowercase())
             .into_iter()
@@ -246,12 +280,14 @@ fn available_launchers(query: &str) -> Vec<Value> {
     result.sort_unstable();
     result
         .into_iter()
-        .take(40)
         .map(|(name, id)| json!({"name":name,"id":id}))
         .collect()
 }
 
 impl Desktop {
+    pub(crate) fn element_app(&self, call: &Call) -> Option<String> {
+        self.nodes.get(&node_id(call).ok()?).map(|n| n.app.clone())
+    }
     async fn connection(&mut self) -> Result<Connection> {
         if let Some(bus) = &self.bus {
             return Ok(bus.clone());
@@ -290,8 +326,53 @@ impl Desktop {
         Ok(result)
     }
 
-    pub async fn preview(&self, call: &Call) -> Result<Value> {
+    pub(crate) fn pending_window(&self) -> Option<&str> {
+        self.pending_windows.values().next().map(String::as_str)
+    }
+
+    fn record_window_action(&mut self, operation: &str, target: &Value) -> Result<()> {
+        let key = (
+            target["pid"].as_u64().ok_or("Missing process ID")?,
+            target["id"].as_str().ok_or("Missing window ID")?.parse()?,
+        );
+        if operation == "desktop.scan" {
+            self.pending_windows.remove(&key);
+        } else {
+            self.pending_windows.insert(
+                key,
+                target["window"]
+                    .as_str()
+                    .ok_or("Missing window title")?
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub async fn preview(&mut self, call: &Call) -> Result<Value> {
+        self.approved_window = None;
+        if matches!(
+            call.name.as_str(),
+            "desktop.scan" | "desktop.click" | "desktop.input" | "desktop.key" | "desktop.close"
+        ) {
+            let target = if call.name == "desktop.scan"
+                && let Some((&(pid, id), _)) = self
+                    .pending_windows
+                    .iter()
+                    .find(|(_, title)| call.arguments["window"].as_str() == Some(title.as_str()))
+            {
+                window::refreshed_scan(call, id, pid).await?
+            } else {
+                window::target(call).await?
+            };
+            self.approved_window = Some(target.clone());
+            return Ok(target);
+        }
         match call.name.as_str() {
+            "desktop.saved" => self.saved_target().await,
+            "desktop.calculate" => Ok(
+                json!({"launcher":installed_launcher("Calculator")?,"purpose":"Type the sum, press Enter and verify the visible equation locally."}),
+            ),
             "desktop.open" => Ok(json!({"launcher": installed_launcher(field(call, "app")?)?})),
             "desktop.search" => {
                 let app = field(call, "app")?;
@@ -416,6 +497,9 @@ impl Desktop {
                         "push button" | "text" | "entry" | "document web" | "link"
                     ));
             if visible
+                && (call.arguments["composer_only"] != true
+                    || state(&states, FOCUSED)
+                    || routines::message_field(&name))
                 && !sensitive
                 && candidate
                 && (query.is_empty()
@@ -553,6 +637,21 @@ impl Desktop {
     }
 
     pub async fn execute(&mut self, call: &Call) -> Result<String> {
+        if let Some(target) = self.approved_window.take() {
+            let mut approved = call.clone();
+            approved.arguments["window"] = target["window"].clone();
+            let result = window::execute(&approved, &target, &mut self.screenshot).await?;
+            if call.name != "desktop.close" {
+                self.record_window_action(&call.name, &target)?;
+            }
+            return Ok(result);
+        }
+        if call.name == "desktop.saved" {
+            return self.send_saved(call).await;
+        }
+        if call.name == "desktop.calculate" {
+            return window::calculate(field(call, "expression")?).await;
+        }
         if call.name == "desktop.search" {
             return self.search_telegram(call).await;
         }
@@ -587,22 +686,29 @@ impl Desktop {
                 Err("The desktop launcher did not open the application.".into())
             };
         }
-        let bus = self.connection().await?;
         if call.name == "desktop.apps" {
             let query = call.arguments["query"]
                 .as_str()
                 .unwrap_or("")
                 .to_lowercase();
-            let running: Vec<String> = Self::running_apps(&bus)
-                .await?
+            let apps = match self.connection().await {
+                Ok(bus) => Self::running_apps(&bus).await.unwrap_or_default(),
+                Err(_) => vec![],
+            };
+            let running: Vec<String> = apps
                 .into_iter()
                 .map(|(name, _)| name)
                 .filter(|name| name.to_lowercase().contains(&query) || app_matches(&query, name))
                 .collect();
-            return Ok(
-                json!({"running":running,"installed":available_launchers(&query)}).to_string(),
-            );
+            let installed = available_launchers(&query);
+            let offset = call.arguments["offset"]
+                .as_u64()
+                .unwrap_or(0)
+                .min(installed.len() as u64) as usize;
+            let end = (offset + 40).min(installed.len());
+            return Ok(json!({"running":running,"installed":&installed[offset..end],"next_offset":(end<installed.len()).then_some(end)}).to_string());
         }
+        let bus = self.connection().await?;
         if call.name == "desktop.inspect" {
             return self.inspect(&bus, call).await;
         }
@@ -611,21 +717,29 @@ impl Desktop {
             .nodes
             .get(&id)
             .ok_or("Inspect the application again before using that element.")?;
-        let (name, role, states) = details(&bus, &target.object).await?;
-        let (window, _, window_states) = details(&bus, &target.window).await?;
-        if name.chars().take(150).collect::<String>() != target.name
-            || role != target.role
-            || window != target.window_name
-            || !state(&states, SHOWING)
-            || !state(&window_states, SHOWING)
-            || state(&states, DEFUNCT)
-            || role.eq_ignore_ascii_case("password text")
-        {
-            return Err(
-                "The approved target changed. Inspect it again before trying another action."
-                    .into(),
-            );
-        }
+        // Everything up to this point is read-only. Retire the entire snapshot
+        // before asking the coordinator for a fresh observation.
+        let current = details(&bus, &target.object).await;
+        let parent = details(&bus, &target.window).await;
+        let states = match (current, parent) {
+            (Ok((name, role, states)), Ok((window, _, window_states)))
+                if name.chars().take(150).eq(target.name.chars())
+                    && role == target.role
+                    && window == target.window_name
+                    && state(&states, SHOWING)
+                    && state(&window_states, SHOWING)
+                    && !state(&window_states, DEFUNCT)
+                    && !state(&states, DEFUNCT)
+                    && !role.eq_ignore_ascii_case("password text") =>
+            {
+                states
+            }
+            _ => {
+                self.refresh_app = Some(target.app.clone());
+                self.nodes.clear();
+                return Err(TargetChanged.into());
+            }
+        };
         match call.name.as_str() {
             "desktop.read" => {
                 let p = proxy(&bus, &target.object, TEXT).await?;
@@ -663,7 +777,7 @@ impl Desktop {
                 let text = field(call, "text")?;
                 if text.len() > 4096
                     || text.chars().any(|c| c.is_control())
-                    || !state(&states, EDITABLE_STATE)
+                    || !routines::editable(&bus, target, &states).await
                 {
                     return Err(
                         "Use up to 4 KiB of plain single-line text in an editable field.".into(),
@@ -678,7 +792,9 @@ impl Desktop {
                 Ok("Updated the approved text field.".into())
             }
             "desktop.press" => {
-                if field(call, "key")? != "Enter" || !state(&states, EDITABLE_STATE) {
+                if field(call, "key")? != "Enter"
+                    || !routines::editable(&bus, target, &states).await
+                {
                     return Err("Select an editable field and use Enter.".into());
                 }
                 let recipient = field(call, "recipient")?;
@@ -725,5 +841,29 @@ impl Desktop {
             }
             _ => Err("Unknown desktop tool.".into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod pending_tests {
+    use super::*;
+
+    #[test]
+    fn scan_must_match_process_and_window() {
+        let mut desktop = Desktop::default();
+        let target = |pid, id| serde_json::json!({"pid":pid,"id":id,"window":"Chat"});
+        desktop
+            .record_window_action("desktop.click", &target(1, "2"))
+            .unwrap();
+        for other in [target(2, "2"), target(1, "3")] {
+            desktop
+                .record_window_action("desktop.scan", &other)
+                .unwrap();
+            assert_eq!(desktop.pending_window(), Some("Chat"));
+        }
+        desktop
+            .record_window_action("desktop.scan", &target(1, "2"))
+            .unwrap();
+        assert_eq!(desktop.pending_window(), None);
     }
 }

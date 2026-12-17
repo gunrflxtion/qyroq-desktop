@@ -13,6 +13,84 @@ use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, time::Duration};
 
+/// Desktop reasoning budget is independent of the cloud destination.
+pub fn desktop_level(prompt: &str, workload: TaskLevel, resuming: bool) -> TaskLevel {
+    let lower = prompt.to_lowercase();
+    let words: Vec<_> = lower.split_whitespace().collect();
+    if !resuming
+        && workload == TaskLevel::Low
+        && (lower.contains("kalkulator") || lower.contains("calculator"))
+        && words.len() <= 8
+        && words.iter().any(|w| w.contains('+'))
+    {
+        return TaskLevel::Low;
+    }
+    if workload == TaskLevel::High
+        || words.first() == Some(&"/team")
+        || words
+            .iter()
+            .filter(|w| matches!(**w, "dan" | "lalu" | "kemudian" | "and" | "then"))
+            .count()
+            >= 3
+        || [
+            "autokey",
+            "tambahkan scrypt",
+            "tambahkan script",
+            "multitask",
+            "paralel",
+            "parallel",
+            "end-to-end",
+            "tugas kompleks",
+        ]
+        .iter()
+        .any(|w| lower.contains(w))
+    {
+        return TaskLevel::High;
+    }
+    if resuming
+        || workload == TaskLevel::Medium
+        || words.len() > 4
+        || words.iter().any(|w| {
+            matches!(
+                *w,
+                "dan"
+                    | "lalu"
+                    | "and"
+                    | "then"
+                    | "chat"
+                    | "kirim"
+                    | "send"
+                    | "pdf"
+                    | "post"
+                    | "posting"
+                    | "form"
+                    | "balas"
+                    | "cari"
+                    | "search"
+            )
+        })
+    {
+        return TaskLevel::Medium;
+    }
+    if matches!(
+        words.first().copied(),
+        Some("open" | "launch" | "buka" | "halo" | "hi" | "hello" | "hallo" | "hai")
+    ) {
+        TaskLevel::Low
+    } else {
+        TaskLevel::Medium
+    }
+}
+impl TaskLevel {
+    pub fn limits(self) -> (u32, u64, u64) {
+        match self {
+            Self::Low => (3, 150000, 300),
+            Self::Medium => (32, 750000, 1800),
+            Self::High => (48, 1000000, 3600),
+        }
+    }
+}
+
 /// Workload classification used by the cloud router.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TaskLevel {
@@ -153,13 +231,13 @@ pub fn classify(prompt: &str, attachment_count: usize, attachment_bytes: usize) 
         "analyse",
         "analyze the code",
         "check the code",
+        "fix bug",
         "fix a bug",
         "analisis",
         "analisa",
         "beberapa file",
         "refactor",
         "perbaiki bug",
-        "jalankan",
         "compile",
         "cargo",
         "npm",
@@ -330,6 +408,9 @@ pub async fn login_flow(client: &OAuthClient) -> Result<(String, String)> {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use sha2::{Digest, Sha256};
     let mut random = [0u8; 64];
+    #[cfg(windows)]
+    getrandom::fill(&mut random).map_err(|_| "OS random generator unavailable")?;
+    #[cfg(unix)]
     std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut random)?;
     let state = URL_SAFE_NO_PAD.encode(&random[..32]);
     let verifier = URL_SAFE_NO_PAD.encode(&random[32..]);
@@ -349,6 +430,11 @@ pub async fn login_flow(client: &OAuthClient) -> Result<(String, String)> {
         ],
     )
     .map_err(|e| -> crate::Error { e.into() })?;
+    #[cfg(windows)]
+    std::process::Command::new(crate::win::system("rundll32.exe")?)
+        .args(["url.dll,FileProtocolHandler", url.as_str()])
+        .spawn()?;
+    #[cfg(unix)]
     std::process::Command::new("xdg-open")
         .arg(url.as_str())
         .spawn()
@@ -428,8 +514,14 @@ pub async fn fetch_account_email(token: &str) -> Result<String> {
 // Refresh token storage in Secret Service.
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
 const SECRET_LABEL: &str = "Qyroq Cloud Hybrid refresh token";
 
+#[cfg(windows)]
+pub async fn store_refresh_token(token: &str) -> Result<()> {
+    crate::win::save("refresh_token", token)
+}
+#[cfg(unix)]
 pub async fn store_refresh_token(token: &str) -> Result<()> {
     use tokio::io::AsyncWriteExt;
     if token.trim().is_empty() || token.len() > 16384 {
@@ -463,6 +555,11 @@ pub async fn store_refresh_token(token: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+pub async fn load_refresh_token() -> Result<String> {
+    crate::win::load("refresh_token")
+}
+#[cfg(unix)]
 pub async fn load_refresh_token() -> Result<String> {
     let output = tokio::process::Command::new("/usr/bin/secret-tool")
         .args([
@@ -487,6 +584,11 @@ pub async fn load_refresh_token() -> Result<String> {
 }
 
 /// Store the OAuth client secret in Secret Service.
+#[cfg(windows)]
+pub async fn store_oauth_client_secret(secret: &str) -> Result<()> {
+    crate::win::save("oauth_client_secret", secret)
+}
+#[cfg(unix)]
 pub async fn store_oauth_client_secret(secret: &str) -> Result<()> {
     use tokio::io::AsyncWriteExt;
     if secret.trim().is_empty() || secret.len() > 16384 {
@@ -520,6 +622,11 @@ pub async fn store_oauth_client_secret(secret: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+pub async fn load_oauth_client_secret() -> Result<String> {
+    crate::win::load("oauth_client_secret")
+}
+#[cfg(unix)]
 pub async fn load_oauth_client_secret() -> Result<String> {
     let output = tokio::process::Command::new("/usr/bin/secret-tool")
         .args([
@@ -554,7 +661,10 @@ pub const CODESPACES_DEFAULT_REPO: &str = "gunrflxtion/qyroq-desktop";
 
 async fn gh_output(args: &[&str], token: &Option<String>) -> Result<std::process::Output> {
     let mut command = tokio::process::Command::new("gh");
-    command.args(args);
+    command
+        .args(args)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env_remove("QYROQ_API_KEY");
     if let Some(token) = token {
         command.env("GH_TOKEN", token);
     }
@@ -586,62 +696,9 @@ pub async fn repo_check(repo: &str, token: &Option<String>) -> Result<()> {
     Ok(())
 }
 
-/// Find a Codespace for this repository, preferring an available instance.
-pub async fn codespace_find(repo: &str, token: &Option<String>) -> Result<Option<String>> {
-    let output = gh_output(
-        &["codespace", "list", "--json", "name,repository,state"],
-        token,
-    )
-    .await?;
-    let text = gh_stdout(output, "Daftar codespace")?;
-    let list: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap_or_default();
-    let mut stopped: Option<String> = None;
-    for item in &list {
-        if item.get("repository").and_then(|r| r.as_str()) != Some(repo) {
-            continue;
-        }
-        let name = item
-            .get("name")
-            .and_then(|n| n.as_str())
-            .unwrap_or("")
-            .to_owned();
-        match item.get("state").and_then(|s| s.as_str()) {
-            Some("Available") => return Ok(Some(name)),
-            Some("Shutdown") if stopped.is_none() => stopped = Some(name),
-            _ => {}
-        }
-    }
-    Ok(stopped)
-}
-
-/// Create a Codespace and wait for it to become available.
-pub async fn codespace_create(repo: &str, token: &Option<String>) -> Result<String> {
-    let output = gh_output(
-        &[
-            "codespace",
-            "create",
-            "--repo",
-            repo,
-            "--machine",
-            CODESPACES_MACHINE,
-            "--idle-timeout",
-            "5m",
-        ],
-        token,
-    )
-    .await?;
-    gh_stdout(output, "Create Codespace")?;
-    for _ in 0..20 {
-        tokio::time::sleep(Duration::from_secs(15)).await;
-        if let Some(name) = codespace_find(repo, token).await? {
-            return Ok(name);
-        }
-    }
-    Err(
-        "The Codespace is still starting after five minutes. Turn Hybrid back on to reconnect."
-            .into(),
-    )
-}
+mod codespaces;
+pub(crate) use codespaces::Lease;
+pub use codespaces::codespace_find;
 
 /// Send the remote command after `--` so gh treats its flags as remote arguments.
 pub async fn codespace_run(
@@ -651,6 +708,7 @@ pub async fn codespace_run(
 ) -> Result<String> {
     let key = ensure_ssh_key()?;
     let mut gh = tokio::process::Command::new("gh");
+    gh.env_remove("QYROQ_API_KEY");
     gh.args(["codespace", "ssh", "--codespace", codespace, "--", "-i"])
         .arg(key)
         .args([
@@ -667,6 +725,11 @@ pub async fn codespace_run(
         gh.env("GH_TOKEN", token);
     }
     let output = crate::sandbox::capture(gh, 120).await?;
+    if !output.status.success()
+        && String::from_utf8_lossy(&output.stderr).contains("Permission denied (publickey)")
+    {
+        return Err("Codespaces refused the Qyroq SSH key. Verify the gh account, sshd and the selected repository. No local replay.".into());
+    }
     let mut reply = gh_stdout(output.clone(), "Codespace command")?;
     if !output.stderr.is_empty() {
         if !reply.is_empty() {
@@ -685,6 +748,11 @@ pub async fn codespace_stop(codespace: &str, token: &Option<String>) -> Result<(
 }
 
 /// Store the GitHub personal access token in Secret Service.
+#[cfg(windows)]
+pub async fn store_github_token(token: &str) -> Result<()> {
+    crate::win::save("github_token", token)
+}
+#[cfg(unix)]
 pub async fn store_github_token(token: &str) -> Result<()> {
     use tokio::io::AsyncWriteExt;
     if token.trim().is_empty() || token.len() > 1024 {
@@ -719,6 +787,11 @@ pub async fn store_github_token(token: &str) -> Result<()> {
 }
 
 /// Read the GitHub personal access token from Secret Service.
+#[cfg(windows)]
+pub async fn load_github_token() -> Result<String> {
+    crate::win::load("github_token")
+}
+#[cfg(unix)]
 pub async fn load_github_token() -> Result<String> {
     let output = tokio::process::Command::new("secret-tool")
         .args([
@@ -754,10 +827,27 @@ pub fn data_dir() -> Result<PathBuf> {
 /// Create the application SSH key with owner-only permissions if it is missing.
 pub fn ensure_ssh_key() -> Result<PathBuf> {
     let dir = data_dir()?;
+    #[cfg(unix)]
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    #[cfg(unix)]
+    let generator = PathBuf::from("ssh-keygen");
+    #[cfg(windows)]
+    let generator = crate::win::system("OpenSSH/ssh-keygen.exe")?;
     std::fs::create_dir_all(&dir)?;
+    let meta = std::fs::symlink_metadata(&dir)?;
+    if !meta.is_dir() {
+        return Err("Invalid Hybrid key directory".into());
+    }
+    #[cfg(unix)]
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    #[cfg(windows)]
+    crate::win::private_directory(&dir)?;
     let private = dir.join("id_ed25519");
-    if !private.exists() {
-        let status = std::process::Command::new("ssh-keygen")
+    if !private.try_exists()? {
+        if private.is_symlink() || private.with_extension("pub").is_symlink() {
+            return Err("Invalid key path".into());
+        }
+        let status = std::process::Command::new(&generator)
             .args(["-t", "ed25519", "-N", "", "-f"])
             .arg(&private)
             .stdout(std::process::Stdio::null())
@@ -766,12 +856,84 @@ pub fn ensure_ssh_key() -> Result<PathBuf> {
         if !status.success() {
             return Err("Could not create an SSH key. Check that ssh-keygen is available.".into());
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o600))?;
-        }
     }
+    let meta = std::fs::symlink_metadata(&private)?;
+    #[cfg(unix)]
+    if meta.nlink() != 1 {
+        return Err("Multiple key links".into());
+    }
+    #[cfg(windows)]
+    crate::tools::safe_open(
+        &dir,
+        private
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("Invalid key name")?,
+        false,
+        false,
+    )?;
+    if !meta.is_file() {
+        return Err("Invalid Hybrid private key".into());
+    }
+    #[cfg(unix)]
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o600))?;
+    // gh uses the adjacent .pub file to register the identity for this SSH session.
+    let public = private.with_extension("pub");
+    let derived = std::process::Command::new(&generator)
+        .args(["-y", "-P", "", "-f"])
+        .arg(&private)
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    if !derived.status.success() {
+        return Err("Could not validate the Hybrid SSH identity".into());
+    }
+    let expected = String::from_utf8(derived.stdout)?;
+    if !public.try_exists()? {
+        use std::io::Write;
+        #[cfg(unix)]
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(windows)]
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&public)?;
+        #[cfg(unix)]
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&public)?;
+        f.write_all(expected.as_bytes())?;
+    }
+    let meta = std::fs::symlink_metadata(&public)?;
+    #[cfg(unix)]
+    if meta.nlink() != 1 {
+        return Err("Multiple key links".into());
+    }
+    #[cfg(windows)]
+    crate::tools::safe_open(
+        &dir,
+        public
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("Invalid key name")?,
+        false,
+        false,
+    )?;
+    if !meta.is_file() || meta.len() > 16384 {
+        return Err("Invalid Hybrid public key file".into());
+    }
+    let actual = std::fs::read_to_string(&public)?;
+    if actual.lines().count() != 1
+        || !actual
+            .split_whitespace()
+            .take(2)
+            .eq(expected.split_whitespace().take(2))
+    {
+        return Err("The Hybrid SSH public key does not match its private key. Check the Qyroq key pair before reconnecting.".into());
+    }
+    #[cfg(unix)]
+    std::fs::set_permissions(public, std::fs::Permissions::from_mode(0o600))?;
     Ok(private)
 }
 
@@ -814,16 +976,9 @@ pub async fn run_remote(
                 gh_stdout(output, "Look up the Codespace repository")?
             }
         };
-        let selected;
-        let codespace = if codespace.is_empty() {
-            selected = match codespace_find(&repo, &token).await? {
-                Some(name) => name,
-                None => codespace_create(&repo, &token).await?,
-            };
-            selected.as_str()
-        } else {
-            codespace.as_str()
-        };
+        if codespace.is_empty() {
+            return Err("Codespace not prepared".into());
+        }
         let name = repo
             .rsplit('/')
             .next()
@@ -876,15 +1031,27 @@ mod tests {
 
     #[test]
     fn classifier_matches_router_table() {
+        assert_eq!(classify("fix bug", 0, 0), TaskLevel::Medium);
+        assert_eq!(classify("jalankan kalkulator", 0, 0), TaskLevel::Low);
+        assert_eq!(classify(&"é".repeat(1500), 0, 0), TaskLevel::Low);
+        assert_eq!(classify(&"é".repeat(1501), 0, 0), TaskLevel::Medium);
+        assert_eq!(classify("a", 3, 32768), TaskLevel::Medium);
+        assert_eq!(classify("a", 1, 32769), TaskLevel::High);
         assert_eq!(classify("baca file main.rs", 0, 0), TaskLevel::Low);
-        assert_eq!(classify("edit two lines in the config", 0, 0), TaskLevel::Low);
+        assert_eq!(
+            classify("edit two lines in the config", 0, 0),
+            TaskLevel::Low
+        );
         assert_eq!(classify("build this project", 0, 0), TaskLevel::Medium);
         assert_eq!(classify("test one file", 0, 0), TaskLevel::Medium);
         assert_eq!(
             classify("analyze the files in this module", 0, 0),
             TaskLevel::Medium
         );
-        assert_eq!(classify("audit the entire repository", 0, 0), TaskLevel::High);
+        assert_eq!(
+            classify("audit the entire repository", 0, 0),
+            TaskLevel::High
+        );
         assert_eq!(classify("run cargo test", 0, 0), TaskLevel::High);
         assert_eq!(classify("any task", 4, 0), TaskLevel::High);
         assert_eq!(classify("check", 1, 0), TaskLevel::Medium);

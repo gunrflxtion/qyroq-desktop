@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "Qyroq Tab",
+  "version": "1.0.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAoe0SZfuXZ477n9rXcO4C+8avP+gK56TpFWCPaABU1AK2NVt7weEw85Ogptv7AiEiLGu0VKPQNRxroV7uubkDSux5j+J1jR7qiCklQ4nWeubL4NE7TB8y1LjSj2YGxCI9kgnBHnhIKc4xnUVpi1vyAjBBpjHWRvXNHFf+C/+6HlNtbt8cxwyoCqf/uN86WzS9zPUVCo12tE2Uley6/eaF1WuY68kxvEJCn2UfN6tW1eHYuzN8lsLiB4MRllXwzPgqCvrO+YP7qqA54rzKwNTx+qsgGgoLOubzXQaz/Weg4lxQJDt2wxoks2/3OPu+C/+qTRIAa/hn+9W9pWd9G8U1rQIDAQAB",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "nativeMessaging"
+  ],
+  "background": {
+    "service_worker": "worker.js"
+  },
+  "action": {
+    "default_title": "Share this tab with Qyroq / Stop sharing"
+  },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+Shift+Y"
+      }
+    }
+  }
+}

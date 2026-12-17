@@ -5,61 +5,17 @@ use std::{path::PathBuf, time::Duration};
 pub enum BrowserSession {
     #[default]
     Temporary,
+    Persistent(u128),
+    Shared(u64),
     Chrome,
+    Chromium,
+    Edge,
     Firefox(u16),
-}
-
-fn agent_profile(name: &str) -> Result<PathBuf> {
-    use std::os::unix::fs::DirBuilderExt;
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
-        .ok_or("No browser profile directory is available.")?;
-    let path = base.join("qyroq/browser-profiles").join(name);
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&path)?;
-    Ok(path)
-}
-
-const CHROME: &[&str] = &[
-    "/usr/bin/google-chrome",
-    "/usr/bin/google-chrome-stable",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-];
-const FIREFOX: &[&str] = &[
-    "/usr/bin/firefox",
-    "/usr/local/bin/firefox",
-    "/usr/bin/firefox-esr",
-];
-
-fn installed(paths: &[&'static str]) -> Option<&'static str> {
-    paths
-        .iter()
-        .copied()
-        .find(|path| std::path::Path::new(path).is_file())
 }
 
 impl BrowserSession {
     pub fn preferred() -> Self {
-        if installed(CHROME).is_some() {
-            Self::Chrome
-        } else if installed(FIREFOX).is_some() {
-            Self::Firefox(Self::DEFAULT_FIREFOX_PORT)
-        } else {
-            Self::Temporary
-        }
-    }
-
-    pub fn available(self) -> bool {
-        match self {
-            Self::Chrome => installed(CHROME).is_some(),
-            Self::Firefox(_) => installed(FIREFOX).is_some(),
-            Self::Temporary => true,
-        }
+        Self::Temporary
     }
 
     pub(crate) const DEFAULT_FIREFOX_PORT: u16 = 9223;
@@ -93,147 +49,85 @@ impl BrowserSession {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Temporary => "Temporary Chrome profile",
-            Self::Chrome => "Signed-in Chrome",
-            Self::Firefox(_) => "Signed-in Firefox",
+            Self::Persistent(_) => "Persistent · Qyroq",
+            Self::Temporary => "Isolated · Qyroq",
+            Self::Shared(_) => "Shared tab · read only",
+            Self::Chrome => "Imported Chrome",
+            Self::Chromium => "Imported Chromium",
+            Self::Edge => "Imported Edge",
+            Self::Firefox(_) => "Imported Firefox",
         }
     }
 }
 
 impl Browser {
-    pub(crate) async fn open_requested_firefox(port: u16) -> Result<Self> {
-        let connect_error = match Self::attach_firefox(port).await {
-            Ok(browser) => return Ok(browser),
-            Err(error) => error,
-        };
-        let can_start = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok();
-        if !can_start {
-            return Err(connect_error);
-        }
-        let profile = agent_profile("firefox")?;
-        let executable = installed(FIREFOX).ok_or("Firefox was not found.")?;
-        let mut process = tokio::process::Command::new(executable)
-            .args(["--no-remote", "--profile"])
-            .arg(profile)
-            .arg(format!("--remote-debugging-port={port}"))
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()?;
-        let exited = tokio::spawn(async move { process.wait().await });
-        for _ in 0..60 {
-            if exited.is_finished() {
-                return Err("Firefox exited before remote debugging was ready.".into());
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            if tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
-                .await
-                .is_ok()
-            {
-                return Self::attach_firefox(port).await;
-            }
-        }
-        Err("Firefox did not enable remote debugging in time.".into())
-    }
-
     pub async fn open(session: BrowserSession, desktop: bool) -> Result<Self> {
         match session {
+            BrowserSession::Shared(_) => {
+                Err("Use the shared tab directly. Disconnect it before opening other sites.".into())
+            }
             BrowserSession::Temporary => Self::launch(desktop).await,
-            BrowserSession::Chrome => Self::attach_chrome().await,
+            BrowserSession::Persistent(key) => Self::launch_profile(Some(key)).await,
+            BrowserSession::Chrome | BrowserSession::Chromium | BrowserSession::Edge => {
+                Self::chrome_tab(Self::chrome_endpoint(session).await?).await
+            }
             BrowserSession::Firefox(port) => Self::attach_firefox(port).await,
         }
     }
 
-    pub(crate) async fn open_installed_chrome() -> Result<Self> {
-        if let Ok(browser) = Self::attach_chrome().await {
-            return Ok(browser);
-        }
-        let profile = agent_profile("chrome")?;
-        let endpoint = profile.join("DevToolsActivePort");
-        if let Ok(data) = tokio::fs::read_to_string(&endpoint).await
-            && let Ok(browser) = Self::connect_chrome(&data).await
-        {
-            return Ok(browser);
-        }
-        // On first launch, bring the user's live Chrome sessions along by
-        // copying the Cookies file. Best effort: when Chrome is running or
-        // there is no live Cookies file, the dedicated profile just starts
-        // empty and the agent can import from Firefox instead.
-        if !profile.join("Default").join("Cookies").is_file() {
-            let _ = super::copy_chrome_cookies(&profile);
-        }
-        let mut child =
-            tokio::process::Command::new(installed(CHROME).ok_or("Chrome was not found.")?)
-                .arg(format!("--user-data-dir={}", profile.display()))
-                .args([
-                    "--remote-debugging-port=0",
-                    "--remote-debugging-address=127.0.0.1",
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                    "--disable-extensions",
-                    "--disable-background-networking",
-                ])
-                .args(super::chrome_root_args())
-                .arg("about:blank")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()?;
-        tokio::spawn(async move {
-            let _ = child.wait().await;
-        });
-        for _ in 0..60 {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            if let Ok(data) = tokio::fs::read_to_string(&endpoint).await
-                && let Ok(mut browser) = Self::connect_chrome(&data).await
-            {
-                // First launch of this profile: bring the user's Firefox
-                // sign-ins along. This runs once, outside the agent's tool
-                // calls, so the session is simply there when the agent
-                // browses. Best effort; a missing Firefox profile is fine.
-                let marker = profile.join(".firefox-cookies-imported");
-                if !marker.is_file() {
-                    let mut import_result: Result<usize> = Ok(0);
-                    if let Ok(firefox) = super::firefox_profile_dir()
-                        && let Ok(cookies) =
-                            super::read_firefox_cookies(&firefox, &[])
-                        && !cookies.is_empty()
-                    {
-                        import_result = browser.import_cookies(&cookies).await;
-                    }
-                    if import_result.is_ok() {
-                        let _ = std::fs::write(&marker, b"");
-                    }
-                }
-                return Ok(browser);
+    pub async fn check_import(session: BrowserSession) -> Result<()> {
+        match session {
+            BrowserSession::Shared(key) => {
+                crate::shared_tab::request(key, "check").await?;
             }
+            BrowserSession::Temporary | BrowserSession::Persistent(_) => (),
+            BrowserSession::Chrome | BrowserSession::Chromium | BrowserSession::Edge => {
+                Self::chrome_endpoint(session)
+                    .await?
+                    .call("Browser.getVersion", json!({}))
+                    .await?;
+            }
+            BrowserSession::Firefox(port) => Self::firefox_endpoint(port).await?.disconnect().await,
         }
-        Err(
-            "Could not attach to the persistent Chrome profile. Check the open Chrome window."
-                .into(),
-        )
+        Ok(())
     }
 
-    async fn attach_chrome() -> Result<Self> {
+    async fn chrome_endpoint(session: BrowserSession) -> Result<Self> {
+        let profile = match session {
+            BrowserSession::Chrome => "google-chrome",
+            BrowserSession::Chromium => "chromium",
+            BrowserSession::Edge => "microsoft-edge",
+            _ => return Err("Choose a Chromium browser.".into()),
+        };
+        #[cfg(windows)]
+        let directory = PathBuf::from(
+            std::env::var_os("LOCALAPPDATA").ok_or("Missing LOCALAPPDATA")?,
+        )
+        .join(match profile {
+            "google-chrome" => "Google/Chrome/User Data",
+            "microsoft-edge" => "Microsoft/Edge/User Data",
+            _ => "Chromium/User Data",
+        });
+        #[cfg(unix)]
         let directory = std::env::var_os("CHROME_CONFIG_HOME")
             .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
             .ok_or("Chrome’s configuration folder is unavailable")?
-            .join("google-chrome");
+            .join(profile);
         let file = directory.join("DevToolsActivePort");
         let metadata = tokio::fs::symlink_metadata(&file).await.map_err(|_| {
-            "Enable remote debugging in your running Chrome at chrome://inspect/#remote-debugging."
+            "Enable local debugging in the selected running browser. Its DevToolsActivePort must be available."
         })?;
         if !metadata.is_file() || metadata.len() > 1024 {
             return Err("Chrome’s remote debugging endpoint file is invalid.".into());
         }
         let endpoint = tokio::fs::read_to_string(file).await?;
-        Self::connect_chrome(&endpoint).await
+        Self::chrome_socket(&endpoint).await
     }
 
-    async fn connect_chrome(endpoint: &str) -> Result<Self> {
+    async fn chrome_socket(endpoint: &str) -> Result<Self> {
         let mut lines = endpoint.lines();
         let port = lines
             .next()
@@ -249,10 +143,12 @@ impl Browser {
                     && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
             })
             .ok_or("Chrome’s remote debugging path is invalid.")?;
-        let mut browser = Self::connect(
+        Self::connect(
             &format!("ws://127.0.0.1:{port}/devtools/browser/{path}"),
             BrowserProtocol::Chrome { session: None },
-        ).await.map_err(|_| "Could not connect to Chrome. Enable remote debugging and approve Qyroq’s connection in Chrome.")?;
+        ).await.map_err(|_| "Could not connect to Chrome. Enable remote debugging and approve Qyroq’s connection in Chrome.".into())
+    }
+    async fn chrome_tab(mut browser: Self) -> Result<Self> {
         let target = browser
             .call(
                 "Target.createTarget",
@@ -277,8 +173,8 @@ impl Browser {
         Ok(browser)
     }
 
-    async fn attach_firefox(port: u16) -> Result<Self> {
-        if port == 0 {
+    async fn firefox_endpoint(port: u16) -> Result<Self> {
+        if port < 1024 {
             return Err("Enter Firefox’s local remote debugging port.".into());
         }
         let mut browser = Self::connect(
@@ -295,6 +191,10 @@ impl Browser {
                 json!({"capabilities":{"alwaysMatch":{"browserName":"firefox"}}}),
             )
             .await?;
+        Ok(browser)
+    }
+    async fn attach_firefox(port: u16) -> Result<Self> {
+        let mut browser = Self::firefox_endpoint(port).await?;
         let tab = browser
             .call(
                 "browsingContext.create",
@@ -322,6 +222,16 @@ impl Browser {
     }
 
     pub async fn disconnect(&mut self) {
+        if matches!(self._temporary, Some((_, None, _))) {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                self.call("Browser.close", json!({})),
+            )
+            .await;
+            if let Some((process, _, _)) = &mut self._temporary {
+                let _ = tokio::time::timeout(Duration::from_secs(5), process.child.wait()).await;
+            }
+        }
         if matches!(self.protocol, BrowserProtocol::Firefox { .. }) {
             let _ =
                 tokio::time::timeout(Duration::from_secs(2), self.call("session.end", json!({})))
@@ -375,12 +285,12 @@ mod tests {
                         let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
                         let messages = request["messages"].as_array().unwrap();
                         let instructions = messages[0]["content"].as_str().unwrap();
-                        assert!(instructions.contains("Signed-in Firefox"));
+                        assert!(instructions.contains("Imported Firefox"));
                         assert!(instructions.contains("The user named a browser for this task."));
                         let last = messages.last().unwrap()["content"].as_str().unwrap();
                         let answer = if last.contains("Latest airdrop: TestNet") {
                             json!({"kind":"done","summary":"Latest airdrop: TestNet","success":true})
-                        } else if last.contains("Signed-in Firefox tab is active") {
+                        } else if last.contains("Imported Firefox tab is active") {
                             json!({"kind":"tool","name":"browser.text","arguments":{"selector":"#results"}})
                         } else {
                             assert_eq!(last, "buka firefox, masuk ke x, lalu cari airdrop terbaru");
@@ -505,6 +415,15 @@ mod tests {
         context.browser_session = BrowserSession::Firefox(unused.local_addr()?.port());
         drop(unused);
         let (url, server) = fixture_site().await?;
+        context.desktop_browser = true;
+        let navigation = Call {
+            name: "browser.navigate".into(),
+            arguments: json!({"url":url}),
+        };
+        assert!(context.execute(&navigation, 0).await.is_err());
+        assert!(context.browser.is_none());
+
+        context.desktop_browser = false;
         let nav = context
             .execute(
                 &Call {
@@ -525,6 +444,52 @@ mod tests {
             )
             .await?;
         assert!(text.contains("Anonymous fixture"), "{text}");
+        let browser = context.browser.as_mut().unwrap();
+        assert!(browser.preview_jpeg().await.is_none());
+        browser.execute(&Call{name:"browser.navigate".into(),arguments:json!({"url":format!("{}/search?q=airdrop&f=live",url.trim_end_matches('/'))})}, &workspace).await?;
+        let frame = browser.preview_jpeg().await;
+        assert!(frame.is_some_and(|s| s.starts_with("/9j/")));
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_profile_reuses_login_after_process_restart() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("qyroq-persistent-test-{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let _cleanup = super::super::Profile(root.clone());
+        let (url, server) = fixture_site().await?;
+        let folder = root.join("agent-a");
+        let mut first = Browser::launch_at(folder.clone(), true).await?;
+        assert!(Browser::launch_at(folder.clone(), true).await.is_err());
+        action(
+            &mut first,
+            &root,
+            "navigate",
+            json!({"url":format!("{url}/seed")}),
+        )
+        .await?;
+        first.disconnect().await;
+        drop(first);
+        for (dir, expected) in [
+            (folder, "Signed-in fixture"),
+            (root.join("agent-b"), "Anonymous fixture"),
+        ] {
+            let mut browser = Browser::launch_at(dir, true).await?;
+            action(&mut browser, &root, "navigate", json!({"url":url})).await?;
+            assert!(
+                action(&mut browser, &root, "text", json!({}))
+                    .await?
+                    .contains(expected)
+            );
+            let timings = action(&mut browser, &root, "network", json!({})).await?;
+            assert!(!timings.contains(&url));
+            assert!(timings.contains("duration_ms"));
+            let report: serde_json::Value = serde_json::from_str(&timings)?;
+            assert_eq!(report["entries"][0][0], 200);
+            browser.disconnect().await;
+        }
         server.abort();
         Ok(())
     }
@@ -539,11 +504,12 @@ mod tests {
         for (executable, is_firefox) in [
             ("/usr/bin/firefox", true),
             ("/usr/bin/google-chrome", false),
+            ("/usr/bin/chromium", false),
         ] {
             if !Path::new(executable).is_file() {
                 continue;
             }
-            let profile = root.join(if is_firefox { "firefox" } else { "chrome" });
+            let profile = root.join(Path::new(executable).file_name().unwrap());
             std::fs::create_dir(&profile)?;
             let launch = || async {
                 let mut command = tokio::process::Command::new(executable);
@@ -600,10 +566,11 @@ mod tests {
                 if is_firefox {
                     Browser::attach_firefox(endpoint.parse()?).await
                 } else {
-                    Browser::connect_chrome(endpoint).await
+                    Browser::chrome_tab(Browser::chrome_socket(endpoint).await?).await
                 }
             };
             let mut seed = connect(&endpoint).await?;
+            assert!(seed.preview_jpeg().await.is_none());
             action(
                 &mut seed,
                 &root,
@@ -639,16 +606,22 @@ mod tests {
                     .contains("Signed-in fixture"),
                 "{executable}"
             );
+            let refusal = action(
+                &mut browser,
+                &root,
+                "type",
+                json!({"selector":"#secret","text":"blocked"}),
+            )
+            .await?;
             assert!(
-                action(
-                    &mut browser,
-                    &root,
-                    "type",
-                    json!({"selector":"#secret","text":"blocked"})
-                )
-                .await
-                .is_err(),
-                "{executable}"
+                refusal.starts_with("TOOL FAILED:"),
+                "{executable}: {refusal}"
+            );
+            assert_eq!(
+                browser
+                    .evaluate("document.querySelector('#secret').value.length === 0")
+                    .await?,
+                true
             );
             action(
                 &mut browser,

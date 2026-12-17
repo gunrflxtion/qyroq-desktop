@@ -80,7 +80,7 @@ fn nav<'a>(
     let body: Element<'_, Message> = if compact {
         icons::view(icon).into()
     } else {
-        row![icons::view(icon), text(label).size(13)]
+        row![icons::view(icon), text(label).size(12)]
             .spacing(9)
             .align_y(alignment::Vertical::Center)
             .into()
@@ -99,6 +99,14 @@ fn nav<'a>(
         .into()
 }
 impl App {
+    /// Window corner radius: square when the window fills the whole screen
+    /// (maximized / fullscreen), rounded otherwise. A rounded corner on a
+    /// maximized window would show the desktop behind it, since the window
+    /// is transparent.
+    fn corner_radius(&self) -> f32 {
+        if self.maximized { 0. } else { 12. }
+    }
+
     pub(super) fn view(&self) -> Element<'_, Message> {
         let cols = layout::columns(self.width, self.left, self.right, self.route != Route::Chat);
         let mut panes = row![self.rail(cols.left), self.center(cols.center)]
@@ -111,6 +119,7 @@ impl App {
         let body = column![self.titlebar(), panes]
             .width(Length::Fill)
             .spacing(0);
+        let radius = self.corner_radius();
         let window = container(body)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -118,7 +127,7 @@ impl App {
                 background: Some(t.base.into()),
                 text_color: Some(t.text),
                 border: Border {
-                    radius: 12.into(),
+                    radius: radius.into(),
                     width: 1.,
                     color: t.border,
                 },
@@ -177,6 +186,7 @@ impl App {
         )
         .on_press(Message::Drag);
         let t = self.tokens();
+        let radius = self.corner_radius();
         container(
             row![controls, title, Space::new().width(92)]
                 .width(Length::Fill)
@@ -188,8 +198,8 @@ impl App {
             background: Some(t.title.into()),
             border: Border {
                 radius: iced::border::Radius {
-                    top_left: 12.,
-                    top_right: 12.,
+                    top_left: radius,
+                    top_right: radius,
                     ..Default::default()
                 },
                 width: 1.,
@@ -272,8 +282,15 @@ impl App {
                         );
                     } else {
                         let active = agent.id == self.session;
+                        let label = match self.tasks.get(&agent.id) {
+                            Some(task) if task.permission.is_some() => {
+                                format!("{} · Review", agent.title)
+                            }
+                            Some(_) => format!("{} · Running", agent.title),
+                            None => agent.title.clone(),
+                        };
                         let mut inner = row![
-                            button(text(agent.title.clone()).size(13))
+                            button(text(label).size(13))
                                 .width(Length::Fill)
                                 .padding([9, 10])
                                 .style(if active {
@@ -329,7 +346,8 @@ impl App {
             }
         }
         let t = self.tokens();
-        let status_color = if self.busy {
+        let radius = self.corner_radius();
+        let status_color = if !self.tasks.is_empty() {
             Color::from_rgb8(210, 153, 34)
         } else if self.connected == Some(true) {
             Color::from_rgb8(63, 185, 80)
@@ -343,10 +361,10 @@ impl App {
         } else {
             row![
                 text("●").size(9).color(status_color),
-                text(if self.busy {
-                    "Agent busy"
-                } else {
-                    "Agent idle"
+                text(match self.tasks.len() {
+                    0 => "Agent idle".into(),
+                    1 => "1 active task".into(),
+                    count => format!("{count} active tasks"),
                 })
                 .size(10),
                 text(match self.connected {
@@ -385,7 +403,10 @@ impl App {
             border: Border {
                 color: t.border,
                 width: 1.,
-                ..Default::default()
+                radius: iced::border::Radius {
+                    bottom_left: radius,
+                    ..Default::default()
+                },
             },
             ..Default::default()
         })
@@ -393,36 +414,111 @@ impl App {
     }
     fn center(&self, width: f32) -> Element<'_, Message> {
         let content = if self.route == Route::Chat {
-            self.workspace_tool().unwrap_or_else(|| self.chat())
+            self.chat()
         } else {
             self.settings()
         };
+        // The inspector sits at the window's bottom-right corner when shown
+        // (right panel open on the Chat route); otherwise the center does.
+        let inspector_shown = self.right && self.route == Route::Chat;
+        let radius = self.corner_radius();
         let t = self.tokens();
         container(content)
             .width(width)
             .height(Length::Fill)
             .style(move |_| container::Style {
                 background: Some(t.canvas.into()),
+                border: Border {
+                    radius: iced::border::Radius {
+                        bottom_right: if inspector_shown { 0. } else { radius },
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
                 ..Default::default()
             })
+            .into()
+    }
+    fn task_tabs(&self) -> Element<'_, Message> {
+        let mut tabs = row![].spacing(6);
+        for tab in std::iter::once(ToolTab::Chat).chain(self.tabs.iter().copied()) {
+            let (icon, label) = match tab {
+                ToolTab::Chat => (Icon::Chat, "Chat"),
+                ToolTab::Browser => (Icon::Browser, "Browser"),
+                ToolTab::Review => (Icon::Review, "Review"),
+                ToolTab::Terminal => (Icon::Terminal, "Terminal"),
+                ToolTab::File => (Icon::Folder, "Open File"),
+                ToolTab::Settings => (Icon::Settings, "Agent Setting"),
+            };
+            let active = tab == self.current_tab();
+            let entry = row![
+                button(
+                    row![icons::view(icon).width(15).height(15), text(label).size(12)]
+                        .spacing(6)
+                        .align_y(alignment::Vertical::Center)
+                )
+                .padding([5, 9])
+                .style(theme::quiet)
+                .on_press(Message::SwitchTab(tab)),
+                (tab != ToolTab::Chat).then(|| button(
+                    icons::view(Icon::Close).width(12).height(12)
+                )
+                .padding(5)
+                .style(theme::quiet)
+                .on_press(Message::CloseTab(tab)))
+            ]
+            .align_y(alignment::Vertical::Center);
+            tabs = tabs.push(container(entry).style(move |theme| {
+                let mut style = theme::panel(theme);
+                if !active {
+                    style.border.width = 0.;
+                    style.background = Some(
+                        theme::ThemeTokens::for_theme(theme)
+                            .border
+                            .scale_alpha(0.23)
+                            .into(),
+                    );
+                }
+                style.border.radius = iced::border::Radius {
+                    top_left: 7.,
+                    top_right: 7.,
+                    ..Default::default()
+                };
+                style
+            }));
+        }
+        scrollable(tabs)
+            .direction(widget::scrollable::Direction::Horizontal(
+                widget::scrollable::Scrollbar::new()
+                    .width(3)
+                    .scroller_width(3),
+            ))
+            .width(Length::Fill)
             .into()
     }
     fn chat(&self) -> Element<'_, Message> {
         let t = self.tokens();
         let top = row![
-            Space::new().width(Length::Fill),
-            (self.chat_scroll > 1.).then(|| widget::tooltip(
-                icon_button(Icon::ArrowDown, Message::LatestMessage),
-                "Jump to latest message",
-                widget::tooltip::Position::Bottom,
-            )),
+            self.task_tabs(),
+            (self.current_tab() == ToolTab::Chat && self.chat_scroll > 1.).then(
+                || widget::tooltip(
+                    icon_button(Icon::ArrowDown, Message::ScrollToLatest),
+                    "Jump to latest message",
+                    widget::tooltip::Position::Bottom,
+                )
+            ),
             if !self.right {
                 icon_button(Icon::PanelRight, Message::Right)
             } else {
                 button(Space::new().width(17).height(17)).style(theme::quiet)
             }
-        ]
-        .padding([5, 14]);
+        ];
+        let top = container(column![top, rule::horizontal(1)]).padding(iced::Padding {
+            top: 10.,
+            bottom: 12.,
+            left: 18.,
+            right: 18.,
+        });
         let mut feed = column![]
             .spacing(18)
             .width(Length::Fill)
@@ -505,22 +601,6 @@ impl App {
                             .style(theme::editor),
                     );
                 }
-                if index == self.bubbles.len() - 1 && self.workspace_edited {
-                    let mut actions = row![
-                        button("View Diff")
-                            .style(theme::quiet)
-                            .on_press(Message::Diff)
-                    ]
-                    .spacing(6);
-                    {
-                        actions = actions.push(
-                            button("Run Integration Tests")
-                                .style(theme::quiet)
-                                .on_press(Message::Tests),
-                        );
-                    }
-                    card = card.push(actions);
-                }
                 let copy = button(icons::view(Icon::Copy).width(14).height(14))
                     .padding([2, 6])
                     .style(theme::quiet)
@@ -530,13 +610,27 @@ impl App {
                         .padding([16, 20])
                         .width(Length::Fill)
                         .style(theme::panel),
-                    row![Space::new().width(Length::Fill), copy],
+                    row![
+                        Space::new().width(Length::Fill),
+                        button(
+                            text(if bubble.selecting {
+                                "Preview"
+                            } else {
+                                "Select text"
+                            })
+                            .size(12)
+                        )
+                        .style(theme::quiet)
+                        .on_press(Message::ToggleSelection(index)),
+                        copy
+                    ],
                 ]
                 .spacing(4);
                 feed = feed.push(self.bubble_context(index, bubble_body));
             }
         }
-        if let Some(request) = &self.permission {
+        let task = self.tasks.get(&self.session);
+        if let Some(request) = task.and_then(|task| task.permission.as_ref()) {
             use qyroq_core::agent::Approval;
             feed = feed.push(
                 container(
@@ -575,12 +669,12 @@ impl App {
                 .width(Length::Fill)
                 .style(theme::panel),
             );
-        } else if self.busy {
-            let body: Element<'_, Message> = if self.live_markdown.items().is_empty() {
-                text("Thinking…").color(t.muted).into()
+        } else if let Some(task) = task {
+            let body: Element<'_, Message> = if task.live_markdown.items().is_empty() {
+                text(&task.progress).color(t.muted).into()
             } else {
                 markdown::view(
-                    self.live_markdown.items(),
+                    task.live_markdown.items(),
                     markdown::Settings::with_text_size(13, self.theme()),
                 )
                 .map(Message::Link)
@@ -592,7 +686,7 @@ impl App {
                     .style(theme::panel),
             );
         }
-        if !self.busy
+        if !self.busy()
             && !self.saving
             && !self.testing
             && !matches!(
@@ -601,15 +695,20 @@ impl App {
             )
             && !self.status.starts_with("Connected")
         {
-            feed = feed.push(
-                container(
-                    text(&self.status)
-                        .size(12)
-                        .color(Color::from_rgb8(248, 81, 73)),
-                )
-                .padding(12)
-                .style(theme::panel),
-            );
+            let mut notice = column![
+                text(&self.status)
+                    .size(12)
+                    .color(Color::from_rgb8(248, 81, 73))
+            ]
+            .spacing(8);
+            if self.can_resume {
+                notice = notice.push(
+                    button("Resume task")
+                        .style(theme::outlined)
+                        .on_press(Message::Resume),
+                );
+            }
+            feed = feed.push(container(notice).padding(12).style(theme::panel));
         }
         let session = self.session;
         let feed = scrollable(container(feed).center_x(Length::Fill))
@@ -620,8 +719,12 @@ impl App {
         let composer = self.composer();
         column![
             top,
-            feed,
-            container(composer).padding([14, 22]).center_x(Length::Fill)
+            if self.web.active {
+                self.browser_panel()
+            } else {
+                self.workspace_tool().unwrap_or_else(|| Element::from(feed))
+            },
+            container(composer).padding([13, 18]).center_x(Length::Fill)
         ]
         .height(Length::Fill)
         .into()
@@ -681,16 +784,13 @@ impl App {
             ),
             crate::popover::access(
                 button(centered_dropdown(
-                    if matches!(
-                        self.hybrid,
-                        HybridState::On { .. }
-                            | HybridState::OnCodespaces { .. }
-                            | HybridState::Preparing
-                    ) {
-                        "Hybrid ✓".to_string()
-                    } else {
-                        "Hybrid".to_string()
-                    },
+                    match self.hybrid {
+                        HybridState::Preparing => "Hybrid …",
+                        HybridState::Failed(_) => "Hybrid !",
+                        HybridState::Off => "Hybrid",
+                        _ => "Hybrid ✓",
+                    }
+                    .to_owned(),
                     10.,
                 ))
                 .padding([3, 6])
@@ -725,12 +825,12 @@ impl App {
                 .on_press(Message::ModelMenu(!self.model_popup)),
                 self.model_popup.then(|| self.model_menu())
             ),
-            button(if self.busy { "Stop" } else { "Send" })
+            button(if self.busy() { "Stop" } else { "Send" })
                 .width(44)
                 .height(24)
                 .padding([3, 6])
                 .style(theme::send)
-                .on_press(if self.busy {
+                .on_press(if self.busy() {
                     Message::Stop
                 } else {
                     Message::Send
@@ -774,7 +874,11 @@ impl App {
         }
         container(body.push(toolbar))
             .padding(12)
-            .max_width(760)
+            .max_width(if self.current_tab() == ToolTab::Chat {
+                760.
+            } else {
+                f32::INFINITY
+            })
             .width(Length::Fill)
             .style(theme::panel)
             .into()
@@ -822,7 +926,7 @@ impl App {
                 } else {
                     theme::quiet
                 })
-                .on_press_maybe((!self.busy).then(|| Message::ChooseModel(choice.clone()))),
+                .on_press_maybe((!self.busy()).then(|| Message::ChooseModel(choice.clone()))),
             );
         }
         let supported = qyroq_core::provider::effort_supported(&self.config());
@@ -837,7 +941,7 @@ impl App {
                     } else {
                         theme::quiet
                     })
-                    .on_press_maybe((supported && !self.busy).then_some(Message::Level(level))),
+                    .on_press_maybe((supported && !self.busy()).then_some(Message::Level(level))),
             );
         }
         container(
@@ -881,7 +985,7 @@ impl App {
                 } else {
                     theme::quiet
                 })
-                .on_press_maybe((!self.busy).then_some(Message::Access(mode))),
+                .on_press_maybe((!self.busy()).then_some(Message::Access(mode))),
             );
         }
         container(choices)
@@ -916,9 +1020,11 @@ impl App {
                 col = col.push(text(format!("Hybrid enabled · {account}")).size(12));
                 col = col.push(text(format!("Project: {project}")).size(11).color(t.muted));
                 col = col.push(
-                    text("Medium and high workload tasks run in the cloud while Cloud Hybrid is enabled.")
-                        .size(11)
-                        .color(t.muted),
+                    text(
+                        "Medium and high terminal commands run remotely. Files and Git stay local.",
+                    )
+                    .size(11)
+                    .color(t.muted),
                 );
             }
             HybridState::OnCodespaces {
@@ -928,12 +1034,16 @@ impl App {
             } => {
                 col = col.push(text(format!("Hybrid enabled · {account}")).size(12));
                 col = col.push(
-                    text(format!("Codespaces: {repo} / {codespace}"))
-                        .size(11)
-                        .color(t.muted),
+                    text(if codespace.is_empty() {
+                        format!("{repo} · On demand")
+                    } else {
+                        format!("{repo} / {codespace}")
+                    })
+                    .size(11)
+                    .color(t.muted),
                 );
                 col = col.push(
-                    text("Medium and high workload tasks run in the Codespace while Cloud Hybrid is enabled.")
+                    text("Terminal commands for medium and high tasks run remotely. SSH is checked on first use. Files and Git stay local.")
                         .size(11)
                         .color(t.muted),
                 );
@@ -942,7 +1052,7 @@ impl App {
                 col = col.push(text("Setting up Cloud Hybrid…").size(12));
                 col = col.push(
                     text(if self.hybrid_cloud == "codespaces" {
-                        "Starting the Codespace…"
+                        "Checking GitHub and repository access…"
                     } else {
                         "Sign in to Google in your browser."
                     })
@@ -1039,7 +1149,7 @@ impl App {
                         (!self.hybrid_repo.trim().is_empty())
                             .then_some(Message::HybridConnect),
                     ),
-                text("A classic GitHub token needs the repo and codespace scopes. Qyroq stores it in Secret Service.")
+                text("A classic GitHub token needs the repo and codespace scopes. Qyroq stores it in the system credential store.")
                     .size(10)
                     .color(t.muted),
             ]
@@ -1065,7 +1175,7 @@ impl App {
                         && !self.hybrid_client_secret.trim().is_empty())
                     .then_some(Message::HybridConnect),
                 ),
-            text("Create a desktop OAuth client in Google Cloud Console. Qyroq stores the client secret in Secret Service.")
+            text("Create a desktop OAuth client in Google Cloud Console. Qyroq stores the client secret in the system credential store.")
                 .size(10)
                 .color(t.muted),
         ]
@@ -1122,7 +1232,7 @@ impl App {
             let item = |label: String, action: Option<Message>| {
                 button(text(label).size(12))
                     .width(Length::Fill)
-                    .padding([6, 8])
+                    .padding([5, 9])
                     .style(theme::quiet)
                     .on_press_maybe(action)
             };
@@ -1183,6 +1293,7 @@ impl App {
     }
     fn inspector(&self) -> Element<'_, Message> {
         let t = self.tokens();
+        let radius = self.corner_radius();
         let mut cards = column![].spacing(10);
         for (icon, title, subtitle, message) in [
             (
@@ -1202,6 +1313,21 @@ impl App {
                 "Open File",
                 "Browse & open workspace files",
                 Message::OpenFile,
+            ),
+            // Per-agent settings. One card only: it opens the Agent Setting
+            // panel, which lists this agent's own Skills, Memory, Soul,
+            // Identity, User, and Agents files.
+            (
+                Icon::Settings,
+                "Agent Setting",
+                "Configure agent settings & options",
+                Message::AgentSettings,
+            ),
+            (
+                Icon::Browser,
+                "Browser",
+                "Browse web pages & preview",
+                Message::Browser(browser::Action::Open),
             ),
         ] {
             cards = cards.push(
@@ -1231,7 +1357,7 @@ impl App {
                 Space::new().height(28),
                 cards,
                 Space::new().height(Length::Fill),
-                text(if self.busy {
+                text(if self.busy() {
                     "● Agent busy · Executing task"
                 } else {
                     "● Agent idle · Awaiting user input"
@@ -1249,7 +1375,10 @@ impl App {
             border: Border {
                 color: t.border,
                 width: 1.,
-                ..Default::default()
+                radius: iced::border::Radius {
+                    bottom_right: radius,
+                    ..Default::default()
+                },
             },
             ..Default::default()
         })
@@ -1517,14 +1646,14 @@ impl App {
                                     .padding([7, 12])
                                     .style(theme::outlined)
                                     .on_press_maybe(
-                                        (!self.saving && !self.busy)
+                                        (!self.saving && !self.busy())
                                             .then_some(Message::EditProvider(profile.id))
                                     ),
                                 button("Delete")
                                     .padding([7, 12])
                                     .style(theme::outlined)
                                     .on_press_maybe(
-                                        (!self.saving && !self.busy)
+                                        (!self.saving && !self.busy())
                                             .then_some(Message::DeleteProvider(profile.id))
                                     )
                             ]

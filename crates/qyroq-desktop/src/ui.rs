@@ -28,6 +28,7 @@ use qyroq_core::{
 };
 
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::mpsc,
     time::{Duration, Instant},
@@ -52,22 +53,21 @@ pub enum Service {
     OpenAi,
     Anthropic,
     Gemini,
+    #[serde(alias = "Subq")]
     Custom,
     Ollama,
-    Subq,
 }
 impl Service {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 5] = [
         Self::OpenAi,
         Self::Anthropic,
         Self::Gemini,
         Self::Custom,
         Self::Ollama,
-        Self::Subq,
     ];
     fn provider(self) -> Provider {
         match self {
-            Self::OpenAi | Self::Custom | Self::Subq => Provider::OpenAi,
+            Self::OpenAi | Self::Custom => Provider::OpenAi,
             Self::Anthropic => Provider::Anthropic,
             Self::Gemini => Provider::Gemini,
             Self::Ollama => Provider::Ollama,
@@ -80,7 +80,6 @@ impl Service {
             Self::Gemini => "gemini",
             Self::Custom => "custom",
             Self::Ollama => "ollama",
-            Self::Subq => "subq",
         }
     }
     fn endpoint(self) -> &'static str {
@@ -90,7 +89,6 @@ impl Service {
             Self::Gemini => "https://generativelanguage.googleapis.com/v1beta",
             Self::Custom => "",
             Self::Ollama => "http://127.0.0.1:11434",
-            Self::Subq => "https://api.subq.ai/v1",
         }
     }
     fn legacy(self) -> usize {
@@ -99,7 +97,6 @@ impl Service {
             Self::Anthropic => 3,
             Self::Gemini => 4,
             Self::Ollama => 1,
-            Self::Subq => 5,
         }
     }
 }
@@ -111,7 +108,6 @@ impl std::fmt::Display for Service {
             Self::Gemini => "Gemini",
             Self::Custom => "OpenAI-compatible",
             Self::Ollama => "Ollama",
-            Self::Subq => "SubQ",
         })
     }
 }
@@ -149,7 +145,7 @@ pub enum ProviderField {
 pub enum Message {
     Route(Route),
     ChatScrolled(i64, f32),
-    LatestMessage,
+    ScrollToLatest,
     Browser(browser::Action),
     Left,
     Right,
@@ -196,6 +192,7 @@ pub enum Message {
     HybridConnect,
     HybridSetup(Result<HybridState, String>),
     Permission(i64, qyroq_core::agent::Approval),
+    Resume,
     ResetApprovals,
     RedTeam(bool),
     EditProvider(u64),
@@ -207,6 +204,23 @@ pub enum Message {
     TerminalPaste(u64, Option<String>),
     OpenFile,
     OpenedFile(u64, Result<Option<(PathBuf, String)>, String>),
+    // Per-agent settings (right taskbar, one "Agent Setting" card below
+    // Open File). The panel lists this agent's own Soul / Memory /
+    // Identity / User / Agents / Skills; each opens its editor.
+    AgentSettings,
+    AgentFiles(qyroq_core::agent_files::AgentFileKind),
+    AgentFileEdit(text_editor::Action),
+    AgentFileSave,
+    AgentFileSkill(String),
+    AgentFileSkillAdd,
+    AgentFileSkillDelete,
+    AgentFileSkillName(String),
+    AgentFileImport,
+    AgentFileImported(i64, qyroq_core::agent_files::AgentFileKind, Option<PathBuf>),
+    SkillsLoaded(
+        i64,
+        Result<std::collections::BTreeMap<String, String>, String>,
+    ),
     ChooseModel(ModelChoice),
     Level(Level),
     Key(String),
@@ -224,13 +238,14 @@ pub enum Message {
     Cloud(cloud::Action),
     OsTheme(bool),
     PickProject,
-    PickedProject(Option<PathBuf>),
+    PickedProject(i64, Option<PathBuf>),
     Attach,
-    Attached(Result<Vec<PathBuf>, String>),
+    Attached(i64, Result<Vec<PathBuf>, String>),
     RemoveAttachment(usize),
     Reasoning(usize),
     Window(Option<window::Id>),
     WindowEvent((window::Id, window::Event)),
+    Maximized(bool),
     Frame,
     Backdrop(String),
     Drag,
@@ -246,8 +261,30 @@ pub enum Message {
     SelectCheckpoint(Option<i64>),
     RestoreCheckpoint(i64),
     CheckpointRestored(Result<String, String>),
+    SwitchTab(ToolTab),
+    CloseTab(ToolTab),
     Dismiss,
-    Tests,
+    ToggleSelection(usize),
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolTab {
+    Chat,
+    Browser,
+    Review,
+    Terminal,
+    File,
+    Settings,
+}
+impl WorkspacePanel {
+    fn tab(&self) -> ToolTab {
+        match self {
+            Self::Chat => ToolTab::Chat,
+            Self::Review { .. } | Self::Checkpoints => ToolTab::Review,
+            Self::Terminal => ToolTab::Terminal,
+            Self::File { .. } => ToolTab::File,
+            Self::AgentSettings | Self::AgentFile { .. } => ToolTab::Settings,
+        }
+    }
 }
 enum WorkspacePanel {
     Chat,
@@ -261,6 +298,10 @@ enum WorkspacePanel {
     File {
         title: String,
         text: String,
+    },
+    AgentSettings,
+    AgentFile {
+        kind: qyroq_core::agent_files::AgentFileKind,
     },
 }
 
@@ -278,7 +319,7 @@ impl Bubble {
         let (reasoning, content) = split_reasoning(&message.content);
         Self {
             formatted: (message.role == "assistant").then(|| markdown::Content::parse(content)),
-            selecting: false,
+            selecting: true,
             role: message.role,
             editor: text_editor::Content::with_text(content),
             raw: content.to_owned(),
@@ -317,7 +358,16 @@ pub struct App {
     route: Route,
     browser_session: qyroq_core::integrations::BrowserSession,
     browser_port: String,
+    local_data: qyroq_core::browser_profile::Data,
+    pending_data: Option<browser::Selection>,
+    browser_advanced: bool,
+    confirm_clear: bool,
     browser_status: String,
+    browser_connecting: bool,
+    web: browser::Tab,
+    browser_preview: Option<(i64, browser::Preview)>,
+    page_request: u64,
+    page_loading: bool,
     left: bool,
     right: bool,
     width: f32,
@@ -352,10 +402,12 @@ pub struct App {
     hybrid_github_token: String,
     hybrid_client_id: String,
     hybrid_client_secret: String,
-    permission: Option<PendingApproval>,
     profiles: Vec<profiles::ProviderProfile>,
     profile_id: Option<u64>,
     provider_dialog: bool,
+    tabs: Vec<ToolTab>,
+    parked: Vec<WorkspacePanel>,
+    height: f32,
     workspace_panel: WorkspacePanel,
     checkpoints: Vec<qyroq_core::checkpoints::Checkpoint>,
     selected_checkpoint: Option<i64>,
@@ -365,10 +417,17 @@ pub struct App {
     terminal: Option<terminal::Session>,
     terminal_error: String,
     terminal_menu: bool,
+    // Per-agent files panel (right taskbar, below Open File). The editor
+    // holds the current agent's file content; skills are this agent's own.
+    agent_file_editor: text_editor::Content,
+    agent_file_kind: qyroq_core::agent_files::AgentFileKind,
+    agent_file_skills: Vec<String>,
+    agent_file_selected_skill: Option<String>,
+    agent_file_new_skill: String,
+    agent_file_status: String,
     level: Level,
     workspace: PathBuf,
     attachments: Vec<PathBuf>,
-    busy: bool,
     saving: bool,
     testing: bool,
     request_id: u64,
@@ -378,16 +437,34 @@ pub struct App {
     audit_left: i64,
     status: String,
     goal: String,
-    workspace_edited: bool,
-    live_markdown: markdown::Content,
-    events: Option<mpsc::Receiver<qyroq_core::agent::Event>>,
-    cancel: Option<tokio::sync::watch::Sender<bool>>,
+    tasks: HashMap<i64, RunningTask>,
+    drafts: HashMap<i64, ChatDraft>,
+    can_resume: bool,
     run: Option<i64>,
     closing: bool,
     window: Option<window::Id>,
+    maximized: bool,
     started: Instant,
     painted: bool,
     backdrop: String,
+}
+
+struct RunningTask {
+    run: i64,
+    workspace: PathBuf,
+    access: AccessMode,
+    hybrid: bool,
+    events: mpsc::Receiver<qyroq_core::agent::Event>,
+    cancel: tokio::sync::watch::Sender<bool>,
+    permission: Option<PendingApproval>,
+    live_markdown: markdown::Content,
+    progress: String,
+}
+
+struct ChatDraft {
+    workspace: PathBuf,
+    editor: text_editor::Content,
+    attachments: Vec<PathBuf>,
 }
 
 struct PendingApproval {
@@ -416,7 +493,7 @@ impl App {
             "custom" => Service::Custom,
             "ollama" => Service::Ollama,
             "openai" => Service::OpenAi,
-            "subq" => Service::Subq,
+            "subq" => Service::Custom,
             _ => match store.setting("provider", "2")?.as_str() {
                 "1" => Service::Ollama,
                 "3" => Service::Anthropic,
@@ -456,8 +533,15 @@ impl App {
             model_names.push(model.clone());
         }
         let store_access = store.setting("native:access", "\"Full\"")?;
-        let hybrid: HybridState = serde_json::from_str(&store.setting("hybrid:state", "\"Off\"")?)
-            .unwrap_or(HybridState::Off);
+        let hybrid = match serde_json::from_str(&store.setting("hybrid:state", "\"Off\"")?) {
+            Ok(HybridState::Preparing) => {
+                HybridState::Failed("Setup was interrupted. Switch Hybrid on to reconnect.".into())
+            }
+            Ok(state) => state,
+            Err(_) => HybridState::Failed(
+                "Saved Hybrid configuration is invalid. Reconnect Hybrid.".into(),
+            ),
+        };
         let hybrid_cloud = store
             .setting("hybrid:cloud", "shell")
             .unwrap_or_else(|_| "shell".into());
@@ -478,16 +562,8 @@ impl App {
         let lsp = server_settings(servers::Server::Lsp)?;
         let plugin_editor = text_editor::Content::with_text(&store.setting("plugins:local", "[]")?);
         let sync_repo = store.setting("sync:repo", "")?;
-        let browser_session = match store.setting("browser:session", "")?.as_str() {
-            "temporary" => qyroq_core::integrations::BrowserSession::Temporary,
-            "chrome" => qyroq_core::integrations::BrowserSession::Chrome,
-            value => value
-                .parse::<u16>()
-                .ok()
-                .filter(|port| *port >= 1024)
-                .map(qyroq_core::integrations::BrowserSession::Firefox)
-                .unwrap_or_else(qyroq_core::integrations::BrowserSession::preferred),
-        };
+        let browser_session = qyroq_core::browser_profile::selection(&store, session)?;
+        let local_data = qyroq_core::browser_profile::Data::load(&store, session)?;
         let red_team = qyroq_core::red_team::RedTeam::load(&store)?;
         let audit_left = red_team.seconds_left();
         let mut app = Self {
@@ -517,7 +593,16 @@ impl App {
                 qyroq_core::integrations::BrowserSession::Firefox(port) => port.to_string(),
                 _ => "9223".into(),
             },
+            local_data,
+            pending_data: None,
+            browser_advanced: false,
+            confirm_clear: false,
             browser_status: String::new(),
+            browser_connecting: false,
+            web: Default::default(),
+            browser_preview: None,
+            page_request: 0,
+            page_loading: false,
             left,
             right,
             width: 1280.,
@@ -552,10 +637,12 @@ impl App {
             hybrid_github_token: String::new(),
             hybrid_client_id: String::new(),
             hybrid_client_secret: String::new(),
-            permission: None,
             profiles: vec![],
             profile_id: None,
             provider_dialog: false,
+            tabs: vec![],
+            parked: vec![],
+            height: 840.,
             workspace_panel: WorkspacePanel::Chat,
             checkpoints: vec![],
             selected_checkpoint: None,
@@ -565,10 +652,15 @@ impl App {
             terminal: None,
             terminal_error: String::new(),
             terminal_menu: false,
+            agent_file_editor: text_editor::Content::new(),
+            agent_file_kind: qyroq_core::agent_files::AgentFileKind::Skills,
+            agent_file_skills: vec![],
+            agent_file_selected_skill: None,
+            agent_file_new_skill: String::new(),
+            agent_file_status: String::new(),
             level,
             workspace: workspace.clone(),
             attachments: vec![],
-            busy: false,
             saving: false,
             testing: false,
             request_id: 0,
@@ -576,13 +668,13 @@ impl App {
             general_status: String::new(),
             status: "Ready".into(),
             goal: String::new(),
-            workspace_edited: false,
-            live_markdown: markdown::Content::new(),
-            events: None,
-            cancel: None,
+            tasks: HashMap::new(),
+            drafts: HashMap::new(),
+            can_resume: false,
             run: None,
             closing: false,
             window: None,
+            maximized: false,
             started,
             painted: false,
             backdrop: String::new(),
@@ -607,6 +699,10 @@ impl App {
         self.reload()
     }
 
+    fn busy(&self) -> bool {
+        self.tasks.contains_key(&self.session)
+    }
+
     fn reload(&mut self) -> qyroq_core::Result<()> {
         let messages = self.store.messages(self.session)?;
         self.goal = messages
@@ -617,11 +713,7 @@ impl App {
             .unwrap_or_default();
         self.bubbles = messages.into_iter().map(Bubble::new).collect();
         self.run = self.store.last_run(self.session)?;
-        self.workspace_edited = self
-            .run
-            .map(|run| self.store.run_edited_workspace(run))
-            .transpose()?
-            .unwrap_or_default();
+        self.can_resume = !self.busy() && self.store.resumable_workspace(self.session)?.is_some();
         self.store
             .set_setting("current_session", &self.session.to_string())?;
         Ok(())
@@ -717,11 +809,11 @@ impl App {
         if !self.painted {
             subscriptions.push(window::frames().map(|_| Message::Frame));
         }
-        if self.busy {
+        if !self.tasks.is_empty() {
             subscriptions.push(iced::time::every(Duration::from_millis(30)).map(|_| Message::Tick));
         }
 
-        if !self.busy && self.route == Route::Advanced && self.audit_left > 0 {
+        if self.tasks.is_empty() && self.route == Route::Advanced && self.audit_left > 0 {
             subscriptions.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick));
         }
         if let Some(terminal) = &self.terminal
@@ -830,6 +922,89 @@ fn platform_settings() -> window::settings::PlatformSpecific {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_chats_keep_approvals_and_cancellation_scoped_to_their_worker() {
+        use qyroq_core::agent::{Approval, Event};
+
+        let root =
+            std::env::temp_dir().join(format!("qyroq-parallel-chats-{}", std::process::id()));
+        let database = root.join("state.db");
+        let store = Store::open(&database).unwrap();
+        let first = store.create_session().unwrap();
+        let second = store.create_session().unwrap();
+        store
+            .set_setting("current_session", &first.to_string())
+            .unwrap();
+        let mut app = App::new(store, database, Instant::now()).unwrap();
+        let queue = |app: &mut App, session, name: &str| {
+            let run = app.store.begin_run(session, name).unwrap();
+            let (events, receiver) = mpsc::channel();
+            let (cancel, cancelled) = tokio::sync::watch::channel(false);
+            app.tasks.insert(
+                session,
+                RunningTask {
+                    run,
+                    workspace: root.join(name),
+                    access: AccessMode::Full,
+                    hybrid: false,
+                    events: receiver,
+                    cancel,
+                    permission: None,
+                    live_markdown: markdown::Content::new(),
+                    progress: String::new(),
+                },
+            );
+            (events, cancelled)
+        };
+        let (first_events, first_cancel) = queue(&mut app, first, "first");
+        let (second_events, second_cancel) = queue(&mut app, second, "second");
+        let approval = |events: &mpsc::Sender<Event>, id| {
+            let (response, decision) = tokio::sync::oneshot::channel();
+            events
+                .send(Event::Permission {
+                    id,
+                    tool: "file.patch".into(),
+                    arguments: serde_json::json!({}),
+                    rememberable: false,
+                    response,
+                })
+                .unwrap();
+            decision
+        };
+        let mut first_approval = approval(&first_events, 41);
+        let mut second_approval = approval(&second_events, 42);
+        let _ = app.update(Message::Tick);
+        let _ = app.update(Message::SelectAgent(second));
+        assert!(app.busy());
+        assert_eq!(app.workspace, root.join("second"));
+        let _ = app.update(Message::Permission(41, Approval::Allow));
+        assert!(first_approval.try_recv().is_err());
+        let _ = app.update(Message::Permission(42, Approval::Allow));
+        assert_eq!(second_approval.try_recv().unwrap(), Approval::Allow);
+        let _ = app.update(Message::Stop);
+        assert!(*second_cancel.borrow());
+        assert!(!*first_cancel.borrow());
+        let _ = app.update(Message::DeleteAgent(first));
+        assert!(app.store.sessions().unwrap().iter().any(|s| s.id == first));
+        second_events
+            .send(Event::Finished(Err("Agent cancelled".into())))
+            .unwrap();
+        let _ = app.update(Message::Tick);
+        assert!(!app.busy());
+        assert!(app.tasks.contains_key(&first));
+        let _ = app.update(Message::SelectAgent(first));
+        let _ = app.update(Message::Permission(41, Approval::Allow));
+        assert_eq!(first_approval.try_recv().unwrap(), Approval::Allow);
+        let _ = app.update(Message::WindowEvent((
+            window::Id::unique(),
+            window::Event::CloseRequested,
+        )));
+        assert!(*first_cancel.borrow());
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn restores_session_and_native_profiles_without_creating_extra_sessions() {
         let root = std::env::temp_dir().join(format!(
@@ -1046,6 +1221,42 @@ mod tests {
     }
 
     #[test]
+    fn browser_import_requires_explicit_success_and_can_be_reset() {
+        let root = std::env::temp_dir().join(format!(
+            "qyroq-browser-import-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let database = root.join("qyroq.db");
+        let store = Store::open(&database).unwrap();
+        store.set_setting("browser:session", "chrome").unwrap();
+        let mut app = App::new(store, database.clone(), Instant::now()).unwrap();
+        use super::browser::Action;
+        use qyroq_core::integrations::BrowserSession::{Chrome, Temporary};
+        assert_eq!(app.browser_session, Temporary);
+        let _ = app.update_browser(Action::Use(Chrome));
+        let _ = app.update_browser(Action::Checked(app.session, Chrome, Err("offline".into())));
+        assert_eq!(app.browser_session, Temporary);
+        let _ = app.update_browser(Action::Use(Chrome));
+        let _ = app.update_browser(Action::Checked(app.session, Chrome, Ok(())));
+        drop(app);
+        let mut app = App::new(
+            Store::open(&database).unwrap(),
+            database.clone(),
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(app.browser_session, Chrome);
+        let _ = app.update_browser(Action::Use(Temporary));
+        assert_eq!(app.browser_session, Temporary);
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn hybrid_switch_codespaces_starts_setup_when_repo_set() {
         let root = std::env::temp_dir().join(format!(
             "qyroq-hybrid-codespaces-{}-{}",
@@ -1064,6 +1275,30 @@ mod tests {
         let _ = app.update(Message::HybridSwitch(true));
         assert!(matches!(app.hybrid, HybridState::Preparing));
         assert!(!app.hybrid_popup);
+        drop(app);
+        let mut app = App::new(
+            Store::open(&database).unwrap(),
+            database.clone(),
+            Instant::now(),
+        )
+        .unwrap();
+        assert!(matches!(app.hybrid, HybridState::Failed(_)));
+        let _ = app.update(Message::HybridSwitch(false));
+        assert_eq!(app.hybrid, HybridState::Off);
+        let state = HybridState::OnCodespaces {
+            account: "dev".into(),
+            repo: "owner/project".into(),
+            codespace: String::new(),
+        };
+        let _ = app.update(Message::HybridSetup(Ok(state.clone())));
+        drop(app);
+        let app = App::new(
+            Store::open(&database).unwrap(),
+            database.clone(),
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(app.hybrid, state);
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1123,6 +1358,7 @@ mod tests {
             role: "assistant".into(),
             content: "Hello **world**".into(),
         });
+        assert!(agent.selecting);
         assert_eq!(agent.raw, "Hello **world**");
         assert_eq!(agent.editor.text(), "Hello **world**");
         let user = Bubble::new(ChatMessage {

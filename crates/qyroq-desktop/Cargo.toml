@@ -13,6 +13,7 @@ path = "src/main.rs"
 qyroq-core.workspace = true
 tokio.workspace = true
 arboard.workspace = true
+alacritty_terminal = { version = "0.26", default-features = false }
 serde_json.workspace = true
 serde.workspace = true
 log = "0.4"
@@ -23,7 +24,6 @@ rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = "0.13"
-alacritty_terminal = { version = "0.26", default-features = false }
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 window-vibrancy = "0.7"

@@ -1,3 +1,4 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
 mod executor;
 mod frame;
 mod icons;
@@ -23,11 +24,36 @@ impl log::Log for RendererLog {
     fn flush(&self) {}
 }
 fn main() -> std::process::ExitCode {
+    if std::env::args().nth(1).as_deref() == Some(qyroq_core::shared_tab::ORIGIN) {
+        return match qyroq_core::shared_tab::host() {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(_) => std::process::ExitCode::FAILURE,
+        };
+    }
     if std::env::var_os("QYROQ_RENDERER_INFO").is_some() {
         let _ = log::set_logger(&RendererLog);
         log::set_max_level(log::LevelFilter::Info);
     }
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
+    if arguments
+        .first()
+        .is_some_and(|arg| arg == "--watch-workflow")
+    {
+        let result = match (
+            arguments.get(1).and_then(|id| id.parse().ok()),
+            arguments.get(2),
+        ) {
+            (Some(id), Some(path)) => qyroq_core::automation::watch_file(id, path),
+            _ => Err("Usage: qyroq --watch-workflow ID RELATIVE_FILE".into()),
+        };
+        return match result {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     if let Some(mode @ ("--run-workflow" | "--run-scheduled-workflow")) =
         arguments.first().map(String::as_str)
     {

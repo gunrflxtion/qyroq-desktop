@@ -2,7 +2,11 @@ use super::Provider;
 use crate::Result;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-use std::{io::Read, os::unix::fs::OpenOptionsExt, path::Path, sync::Arc};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
+use std::{io::Read, path::Path, sync::Arc};
 
 pub const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_IMAGES: usize = 4;
@@ -16,12 +20,25 @@ pub struct ImageInput {
 }
 
 impl ImageInput {
+    #[cfg(unix)]
+    pub(crate) fn screenshot(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_IMAGE_BYTES || mime_type(bytes) != Some("image/png") {
+            return Err("Invalid or oversized window PNG".into());
+        }
+        Ok(Self {
+            mime: "image/png",
+            encoded: STANDARD.encode(bytes).into(),
+            len: bytes.len(),
+        })
+    }
+
     pub fn byte_len(&self) -> usize {
         self.len
     }
 }
 
 pub enum Attachment {
+    Document(crate::attachments::Document),
     Text(String),
     Image(ImageInput),
 }
@@ -41,7 +58,7 @@ fn mime_type(header: &[u8]) -> Option<&'static str> {
 pub fn read_attachment(path: &Path, image_budget: usize) -> Result<Attachment> {
     let mut file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK)
+        .custom_flags(crate::OPEN_FLAGS)
         .open(path)?;
     if !file.metadata()?.is_file() {
         return Err("Attachment must be a regular file.".into());
@@ -50,6 +67,12 @@ pub fn read_attachment(path: &Path, image_budget: usize) -> Result<Attachment> {
     let mut bytes = Vec::new();
     Read::by_ref(&mut file).take(12).read_to_end(&mut bytes)?;
     let mime = mime_type(&bytes);
+    let zip = bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06");
+    if mime.is_none() && (zip || file.metadata()?.len() > MAX_TEXT_BYTES as u64) {
+        return Ok(Attachment::Document(crate::attachments::Document::new(
+            file, zip,
+        )?));
+    }
     let limit = if mime.is_some() {
         image_budget.min(MAX_IMAGE_BYTES)
     } else {
@@ -63,7 +86,7 @@ pub fn read_attachment(path: &Path, image_budget: usize) -> Result<Attachment> {
         return Err(if mime.is_some() {
             "Images must total at most 4 MiB per message."
         } else {
-            "Use PNG, JPEG or WebP, or a UTF-8 text file of at most 16 KiB."
+            "File changed during attachment. Select it again."
         }
         .into());
     }

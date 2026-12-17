@@ -416,6 +416,12 @@ pub fn unit_name(database: &Path, id: i64) -> Result<String> {
     Ok(format!("qyroq-{}-workflow-{id}", &hash[..12]))
 }
 
+#[cfg(windows)]
+#[path = "windows/schedule.rs"]
+mod windows_schedule;
+#[cfg(windows)]
+pub use windows_schedule::schedule;
+#[cfg(unix)]
 pub async fn schedule(
     database: &Path,
     id: i64,
@@ -487,7 +493,7 @@ pub async fn schedule(
         }
         quote(data_home)?;
         let service = format!(
-            "[Unit]\nDescription=Qyroq workflow {id}\n[Service]\nType=oneshot\nExecStart=:{} --run-scheduled-workflow {id}\nEnvironment=\"XDG_DATA_HOME={}\"\nNoNewPrivileges=yes\n",
+            "[Unit]\nDescription=Qyroq workflow {id}\n[Service]\nType=oneshot\nExecStart=:{} --run-scheduled-workflow {id}\nEnvironment=\"XDG_DATA_HOME={}\"\nNoNewPrivileges=yes\nCPUAccounting=yes\nMemoryAccounting=yes\nCPUWeight=50\nMemoryHigh=75%\nTasksMax=512\n",
             quote(executable)?,
             data_home
                 .to_string_lossy()
@@ -538,6 +544,7 @@ pub async fn schedule(
     Ok(())
 }
 
+#[cfg(unix)]
 async fn systemctl(args: &[&str]) -> Result<()> {
     let output = tokio::process::Command::new("systemctl")
         .arg("--user")
@@ -573,7 +580,7 @@ fn headless_inner(id: i64, scheduled: bool) -> Result<()> {
                 Event::Permission { response, .. } => {
                     let _ = response.send(crate::agent::Approval::Deny);
                 }
-                Event::Finished(_) => {}
+                Event::BrowserPreview(..) | Event::Finished(_) => {}
             }
         }
     });
@@ -583,4 +590,42 @@ fn headless_inner(id: i64, scheduled: bool) -> Result<()> {
         .block_on(run_inner(&database, id, sender, None, scheduled));
     let _ = reporter.join();
     result.map(|reply| println!("{}", reply.content))
+}
+
+/// Run an approved workflow once per stable change to a workspace signal file.
+pub fn watch_file(id: i64, path: &str) -> Result<()> {
+    let database = crate::store::data_path()?;
+    let store = Store::open(&database)?;
+    let (workflow, approved) = store.workflow(id)?;
+    if !approved {
+        return Err("Approve the workflow before watching".into());
+    }
+    let root = workflow.workspace.canonicalize()?;
+    let spec = serde_json::to_string(&workflow)?;
+    let fingerprint = || -> Result<_> {
+        let file = crate::tools::safe_open(&root, path, false, false)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err("Choose a regular signal file".into());
+        }
+        Ok((meta.modified()?, meta.len()))
+    };
+    let mut previous = fingerprint()?;
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let next = fingerprint()?;
+        if next == previous {
+            continue;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        if fingerprint()? != next {
+            continue;
+        }
+        let (current, approved) = store.workflow(id)?;
+        if !approved || serde_json::to_string(&current)? != spec {
+            return Err("Workflow changed. Restart the watcher after review.".into());
+        }
+        headless(id)?;
+        previous = fingerprint()?;
+    }
 }

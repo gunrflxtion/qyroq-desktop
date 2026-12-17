@@ -30,7 +30,7 @@ Architecture: amd64
 Maintainer: Qyroq contributors <qyroq@localhost>
 Installed-Size: $QYROQ_INSTALLED_KB
 Depends: libc6 (>= 2.39), libgcc-s1, libsqlite3-0 (>= 3.45), libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libxrandr2, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libvulkan1, libegl1, libgl1, ca-certificates, libsecret-tools, git, fonts-dejavu-core, xdg-utils
-Recommends: at-spi2-core, libglib2.0-bin, bubblewrap, xdg-desktop-portal, mesa-vulkan-drivers | vulkan-icd
+Recommends: python3-reportlab, imagemagick, xdotool, tesseract-ocr, at-spi2-core, libglib2.0-bin, bubblewrap, xdg-desktop-portal, mesa-vulkan-drivers | vulkan-icd
 Description: Native autonomous AI desktop and automation workspace
  Pure Rust Iced/wgpu desktop with native glass panels, provider profiles,
  streaming chat and full-access agents. No GTK, Electron or WebView renderer.

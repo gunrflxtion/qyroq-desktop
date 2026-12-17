@@ -1,9 +1,7 @@
 use crate::Result;
-use std::{
-    path::{Path, PathBuf},
-    process::Stdio,
-    time::Duration,
-};
+#[cfg(unix)]
+use std::path::PathBuf;
+use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{
     io::AsyncReadExt,
     process::{Child, Command},
@@ -13,9 +11,14 @@ pub const OUTPUT_LIMIT: usize = 64 * 1024;
 
 pub struct Process {
     pub child: Child,
+    #[cfg(windows)]
+    _job: std::os::windows::io::OwnedHandle,
+    #[cfg(unix)]
     group: u32,
+    #[cfg(unix)]
     identity: Option<String>,
 }
+#[cfg(unix)]
 impl Drop for Process {
     fn drop(&mut self) {
         // Kill the complete managed process group even when an async task is cancelled.
@@ -28,6 +31,11 @@ impl Drop for Process {
     }
 }
 
+#[cfg(windows)]
+pub fn command(_: &Path, _: &[String], _: bool, _: bool) -> Result<Command> {
+    Err("Restricted command execution requires a Windows sandbox. No command was run.".into())
+}
+#[cfg(unix)]
 pub fn command(
     workspace: &Path,
     argv: &[String],
@@ -119,6 +127,18 @@ pub fn spawn(mut command: Command) -> Result<Process> {
     command.stderr(Stdio::null());
     spawn_pipes(command)
 }
+#[cfg(windows)]
+fn spawn_pipes(mut command: Command) -> Result<Process> {
+    let child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .creation_flags(0x08000000)
+        .spawn()?;
+    let job = crate::win::manage(&child)?;
+    Ok(Process { child, _job: job })
+}
+#[cfg(unix)]
 fn spawn_pipes(mut command: Command) -> Result<Process> {
     let parent = std::process::id() as i32;
     // Also terminate the direct child if the host process crashes before Drop can run.

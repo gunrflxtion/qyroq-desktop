@@ -124,9 +124,18 @@ fn snapshot(store: &Store) -> Result<Vec<u8>> {
         let setting = format!("sync:chat:{}", session.id);
         let mut key = store.setting(&setting, "")?;
         if key.is_empty() {
-            key = std::fs::read_to_string("/proc/sys/kernel/random/uuid")?
-                .trim()
-                .into();
+            #[cfg(windows)]
+            {
+                key = store
+                    .0
+                    .query_row("SELECT lower(hex(randomblob(4))||'-'||hex(randomblob(2))||'-'||hex(randomblob(2))||'-'||hex(randomblob(2))||'-'||hex(randomblob(6)))", [], |row| row.get(0))?;
+            }
+            #[cfg(unix)]
+            {
+                key = std::fs::read_to_string("/proc/sys/kernel/random/uuid")?
+                    .trim()
+                    .into();
+            }
             store.set_setting(&setting, &key)?;
         }
         chats.push(Chat {

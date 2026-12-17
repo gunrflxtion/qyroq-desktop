@@ -12,6 +12,9 @@ pub struct Session {
 }
 
 pub fn data_path() -> Result<PathBuf> {
+    #[cfg(windows)]
+    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("Missing LOCALAPPDATA")?);
+    #[cfg(unix)]
     let base = if let Some(value) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
         let path = PathBuf::from(value);
         if !path.is_absolute() {
@@ -123,14 +126,43 @@ impl Store {
             }) {
                 continue;
             }
-            self.0.execute("UPDATE runs SET state='interrupted',detail='The process was interrupted. Review the journal and checkpoints before continuing.' WHERE id=?", [id])?;
-            self.0.execute(
-                "UPDATE actions SET state='uncertain' WHERE run_id=? AND state='started'",
-                [id],
-            )?;
-            count += 1;
+            if self.interrupt_run(id, "The process was interrupted. Review the journal and checkpoints before continuing.")? {
+                count += 1;
+            }
         }
         Ok(count)
+    }
+
+    pub fn interrupt_run(&self, run: i64, detail: &str) -> Result<bool> {
+        let transaction = self.0.unchecked_transaction()?;
+        let changed = transaction.execute(
+            "UPDATE runs SET state='interrupted',detail=? WHERE id=? AND state='running'",
+            params![detail, run],
+        )?;
+        if changed != 0 {
+            transaction.execute(
+                "UPDATE actions SET state=CASE state WHEN 'started' THEN 'uncertain' ELSE 'cancelled' END
+                 WHERE run_id=? AND state IN ('started','pending')",
+                [run],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(changed != 0)
+    }
+
+    pub fn resumable_workspace(&self, session: i64) -> Result<Option<PathBuf>> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .0
+            .query_row(
+                "SELECT scope FROM runs JOIN run_workspaces ON run_id=runs.id
+             WHERE runs.id=(SELECT max(id) FROM runs WHERE session_id=?)
+             AND runs.state IN ('interrupted','cancelled')",
+                [session],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .map(PathBuf::from))
     }
 
     pub fn sessions(&self) -> Result<Vec<Session>> {
@@ -173,6 +205,10 @@ impl Store {
     }
 
     pub fn delete_session(&self, id: i64) -> Result<()> {
+        if !self.setting(&format!("browser:key:{id}"), "")?.is_empty() {
+            return Err("Delete this agent’s local profile in Settings → Browser before deleting the agent.".into());
+        }
+        crate::browser_profile::clear_local(self, id)?;
         let transaction = self.0.unchecked_transaction()?;
         transaction.execute(
             "DELETE FROM backups WHERE action_id IN (SELECT id FROM actions WHERE run_id IN (SELECT id FROM runs WHERE session_id=?))",
@@ -214,17 +250,39 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    pub fn last_user_message(&self, session: i64) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        Ok(self.0.query_row(
+            "SELECT content FROM messages WHERE session_id=? AND role='user' ORDER BY id DESC LIMIT 1",
+            [session],
+            |row| row.get(0),
+        ).optional()?)
+    }
+
     pub fn begin_run(&self, session: i64, prompt: &str) -> Result<i64> {
+        self.start_attempt(session, prompt, false)
+    }
+    pub fn resume_run(&self, session: i64, prompt: &str) -> Result<i64> {
+        if self.resumable_workspace(session)?.is_none()
+            || self.last_user_message(session)?.as_deref() != Some(prompt)
+        {
+            return Err("The interrupted task has changed.".into());
+        }
+        self.start_attempt(session, prompt, true)
+    }
+    fn start_attempt(&self, session: i64, prompt: &str, resuming: bool) -> Result<i64> {
         let transaction = self.0.unchecked_transaction()?;
         let title: String = prompt.chars().take(42).collect();
         transaction.execute(
             "UPDATE sessions SET title=? WHERE id=? AND title IN ('Sesi baru','New chat')",
             params![title, session],
         )?;
-        transaction.execute(
-            "INSERT INTO messages(session_id,role,content) VALUES (?,'user',?)",
-            params![session, prompt],
-        )?;
+        if !resuming {
+            transaction.execute(
+                "INSERT INTO messages(session_id,role,content) VALUES (?,'user',?)",
+                params![session, prompt],
+            )?;
+        }
         transaction.execute(
             "INSERT INTO runs(session_id,state) VALUES (?,'running')",
             [session],
@@ -259,6 +317,16 @@ impl Store {
         )?;
         transaction.commit()?;
         Ok(())
+    }
+
+    /// Chat session (agent) that owns a run. Errors when the run is
+    /// unknown or already finished.
+    pub fn session_for_run(&self, run: i64) -> Result<i64> {
+        Ok(self.0.query_row(
+            "SELECT session_id FROM runs WHERE id=? AND state='running'",
+            [run],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn fail_run(&self, run: i64, cancelled: bool, detail: &str) -> Result<()> {
@@ -314,13 +382,34 @@ mod tests {
         let store = Store::initialize(Connection::open_in_memory().unwrap()).unwrap();
         let session = store.create_session().unwrap();
         let run = store.begin_run(session, "checkpoint test").unwrap();
+        store.bind_workspace(run, "/example/workspace").unwrap();
+        let started = store
+            .action_begin(run, "file.write", &serde_json::json!({"path":"first.rs"}))
+            .unwrap();
+        store.action_state(started, "started", "").unwrap();
+        store
+            .action_begin(run, "file.write", &serde_json::json!({"path":"second.rs"}))
+            .unwrap();
         assert_eq!(store.recover().unwrap(), 0);
+        assert_eq!(store.resumable_workspace(session).unwrap(), None);
         store
             .0
             .execute("DELETE FROM run_owners WHERE run_id=?", [run])
             .unwrap();
         assert_eq!(store.recover().unwrap(), 1);
         assert!(store.status(session).unwrap().starts_with("interrupted"));
+        assert_eq!(
+            store.resumable_workspace(session).unwrap(),
+            Some(PathBuf::from("/example/workspace"))
+        );
+        assert_eq!(
+            store.last_user_message(session).unwrap().as_deref(),
+            Some("checkpoint test")
+        );
+        let journal = store.action_overview(run).unwrap();
+        assert!(journal.contains("uncertain"));
+        assert!(journal.contains("first.rs"));
+        assert!(journal.contains("cancelled"));
         let reply = crate::provider::Reply {
             content: "result".into(),
             input_tokens: 2,
@@ -331,6 +420,7 @@ mod tests {
         assert_eq!(store.messages(session).unwrap().len(), 1);
         let run = store.begin_run(session, "lanjutkan").unwrap();
         store.complete_run(run, &reply).unwrap();
+        assert_eq!(store.resumable_workspace(session).unwrap(), None);
         assert!(store.complete_run(run, &reply).is_err());
         assert_eq!(store.messages(session).unwrap().len(), 3);
         assert_eq!(store.recover().unwrap(), 0);

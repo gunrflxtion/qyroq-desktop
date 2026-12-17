@@ -2,6 +2,11 @@ use crate::{Result, store::Store};
 use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
+#[cfg(windows)]
+pub fn process_identity(pid: u32) -> Option<String> {
+    crate::win::identity(pid)
+}
+#[cfg(unix)]
 pub fn process_identity(pid: u32) -> Option<String> {
     let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -16,12 +21,33 @@ pub fn digest(bytes: &[u8]) -> String {
 impl Store {
     pub fn action_overview(&self, run: i64) -> Result<String> {
         let mut statement = self.0.prepare(
-            "SELECT id,tool,state FROM actions WHERE run_id=? ORDER BY id DESC LIMIT 64",
+            "SELECT id,substr(tool,1,80),state,
+                CASE WHEN tool IN ('file.write','file.patch','report.pdf')
+                    THEN substr(json_extract(arguments,'$.path'),1,256) END AS path
+             FROM actions WHERE run_id=? ORDER BY id DESC LIMIT 64",
         )?;
-        let rows=statement.query_map([run],|r|Ok(serde_json::json!({"id":r.get::<_,i64>(0)?,"tool":r.get::<_,String>(1)?,"state":r.get::<_,String>(2)?})))?;
-        Ok(serde_json::to_string(
-            &rows.collect::<std::result::Result<Vec<_>, _>>()?,
-        )?)
+        let rows = statement.query_map([run], |row| {
+            let mut action = serde_json::json!({
+                "id": row.get::<_, i64>(0)?,
+                "tool": row.get::<_, String>(1)?,
+                "state": row.get::<_, String>(2)?,
+            });
+            if let Some(path) = row.get::<_, Option<String>>(3)? {
+                action["path"] = path.into();
+            }
+            Ok(action)
+        })?;
+        let mut entries = Vec::new();
+        let mut bytes = 2;
+        for row in rows {
+            let encoded = row?.to_string();
+            bytes += encoded.len() + 1;
+            if bytes > 8192 {
+                break;
+            }
+            entries.push(encoded);
+        }
+        Ok(format!("[{}]", entries.join(",")))
     }
     pub fn action_count(&self, run: i64) -> Result<u32> {
         Ok(self
@@ -68,7 +94,7 @@ impl Store {
     }
     pub fn run_edited_workspace(&self, run: i64) -> Result<bool> {
         Ok(self.0.query_row(
-            "SELECT EXISTS(SELECT 1 FROM actions WHERE run_id=? AND state='completed' AND tool IN ('file.write','file.patch','checkpoint.restore'))",
+            "SELECT EXISTS(SELECT 1 FROM actions WHERE run_id=? AND state='completed' AND tool IN ('file.write','file.patch','report.pdf','checkpoint.restore'))",
             [run],
             |row| row.get(0),
         )?)
@@ -190,5 +216,11 @@ impl Store {
             [run],
             |r| r.get(0),
         )?)
+    }
+}
+
+impl Store {
+    pub(crate) fn last_completed(&self, run: i64, tool: &str) -> Result<bool> {
+        Ok(self.0.query_row("SELECT COALESCE((SELECT state='completed' AND tool=?2 FROM actions WHERE run_id=?1 ORDER BY id DESC LIMIT 1),0)",rusqlite::params![run,tool],|row|row.get(0))?)
     }
 }

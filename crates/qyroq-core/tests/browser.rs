@@ -37,7 +37,20 @@ async fn real_chrome_navigates_types_clicks_and_saves_png() {
                             break;
                         }
                     }
-                    let body=b"<!doctype html><title>Qyroq test</title><input id='value'><button id='go' onclick=\"document.getElementById('result').textContent=document.getElementById('value').value\">Go</button><p id='result'>Waiting</p>";
+                    let body=br#"<!doctype html><title>Qyroq test</title><label>City<select><option>A</option><option value='b'>Bandung</option></select></label><input type='checkbox'><input type='password'><textarea oninput='this.value=this.value.toUpperCase()'></textarea><input type='radio'><input type='date'><input id='value'><button id='go' onclick="document.getElementById('result').textContent=document.getElementById('value').value">Go</button><p id='result'>Waiting</p>
+                    <div data-testid="tweetTextarea_0"><div id="editor" role="textbox" contenteditable="true"></div></div>
+                    <button data-testid="tweetButton" id="publish" disabled>Post</button>
+                    <script>
+                    editor.onpaste = event => {
+                        event.preventDefault();
+                        const draft = event.clipboardData.getData('text/plain');
+                        setTimeout(() => {
+                            editor.innerText = draft;
+                            publish.disabled = false;
+                        }, 30);
+                    };
+                    publish.onclick = () => document.querySelector('#result').innerText = editor.innerText;
+                    </script>"#;
                     let _ = write!(
                         stream,
                         "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -53,8 +66,7 @@ async fn real_chrome_navigates_types_clicks_and_saves_png() {
         }
     });
     let result = async {
-        let mut browser =
-            Browser::launch(std::env::var_os("QYROQ_TEST_WINDOWED_BROWSER").is_some()).await?;
+        let mut browser = Browser::launch(true).await?;
         browser
             .execute(
                 &Call {
@@ -64,6 +76,34 @@ async fn real_chrome_navigates_types_clicks_and_saves_png() {
                 &root,
             )
             .await?;
+        assert!(browser.preview_jpeg().await.is_none());
+        let fields = browser
+            .execute(
+                &Call {
+                    name: "browser.fields".into(),
+                    arguments: json!({}),
+                },
+                &root,
+            )
+            .await?;
+        assert!(!fields.contains("password"));
+        let fields: serde_json::Value = serde_json::from_str(&fields)?;
+        assert_eq!(fields[0]["label"], "City");
+        for (index, value) in ["Bandung", "true", "example", "true", "2026-10-01"]
+            .iter()
+            .enumerate()
+        {
+            let result = browser
+                .execute(
+                    &Call {
+                        name: "browser.type".into(),
+                        arguments: json!({"selector":fields[index]["selector"],"text":value}),
+                    },
+                    &root,
+                )
+                .await?;
+            assert_eq!(result.starts_with("TOOL FAILED"), index == 2, "{result}");
+        }
         browser
             .execute(
                 &Call {
@@ -92,6 +132,28 @@ async fn real_chrome_navigates_types_clicks_and_saves_png() {
             )
             .await?;
         assert!(text.contains("Qyroq integrated"));
+        let draft = "BTC update\nDraf contoh #Bitcoin";
+        let mut action = Call {
+            name: "browser.type".into(),
+            arguments: json!({"selector":"[data-testid=tweetTextarea_0]", "text": draft}),
+        };
+        assert_eq!(
+            browser.execute(&action, &root).await?,
+            "Field value verified"
+        );
+        action.name = "browser.text".into();
+        action.arguments = json!({"selector":"#result"});
+        assert_eq!(browser.execute(&action, &root).await?, "Qyroq integrated");
+        browser
+            .execute(
+                &Call {
+                    name: "browser.click".into(),
+                    arguments: json!({"selector":"[data-testid=tweetButton]"}),
+                },
+                &root,
+            )
+            .await?;
+        assert_eq!(browser.execute(&action, &root).await?, draft);
         browser
             .execute(
                 &Call {

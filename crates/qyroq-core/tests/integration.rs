@@ -412,21 +412,38 @@ async fn sandbox_cancellation_reaps_the_managed_process_tree() {
     .unwrap();
     let process = sandbox::spawn(command).unwrap();
     let root = process.child.id().unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let mut pids = vec![root];
-    let mut index = 0;
-    while index < pids.len() && pids.len() < 32 {
-        let pid = pids[index];
-        if let Ok(children) = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")) {
-            pids.extend(
-                children
-                    .split_whitespace()
-                    .filter_map(|n| n.parse::<u32>().ok()),
-            );
+    let pids = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            // Some Linux environments expose PPid but omit task/*/children.
+            let parents: Vec<(u32, u32)> = fs::read_dir("/proc")
+                .unwrap()
+                .flatten()
+                .filter_map(|entry| {
+                    let pid = entry.file_name().to_str()?.parse().ok()?;
+                    let status = fs::read_to_string(entry.path().join("status")).ok()?;
+                    let parent = status.lines().find_map(|line| line.strip_prefix("PPid:"))?;
+                    Some((pid, parent.trim().parse().ok()?))
+                })
+                .collect();
+            let mut pids = vec![root];
+            let mut index = 0;
+            while index < pids.len() && pids.len() < 32 {
+                let pid = pids[index];
+                pids.extend(
+                    parents
+                        .iter()
+                        .filter_map(|&(child, parent)| (parent == pid).then_some(child)),
+                );
+                index += 1;
+            }
+            if pids.len() >= 3 {
+                break pids;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        index += 1;
-    }
-    assert!(pids.len() >= 3, "{pids:?}");
+    })
+    .await
+    .expect("Sandbox fixture did not start its process tree");
     drop(process);
     for _ in 0..200 {
         if pids.iter().all(|pid| {
@@ -841,6 +858,78 @@ async fn permission_denial_never_executes_write() {
     assert!(result.contains("declined"));
     assert!(!f.work.join("denied.txt").exists());
     assert!(context.store.journal(run).unwrap()[0].contains("denied"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn always_allow_covers_the_whole_task() {
+    let f = Fixture::new();
+    let (_, run) = f.run();
+    let mut context = f.context(run);
+    let (send, receive) = mpsc::channel();
+    let prompts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = prompts.clone();
+    // Answer the first approval card with Always, then stop listening.
+    // Any later card would have nobody to answer it, so the calls below
+    // are wrapped in a timeout: they must not wait for approval at all.
+    let reviewer = std::thread::spawn(move || {
+        loop {
+            match receive.recv_timeout(Duration::from_secs(10)) {
+                Ok(Event::Permission { response, .. }) => {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    response.send(agent::Approval::Always).unwrap();
+                    return;
+                }
+                Ok(_) => continue,
+                Err(_) => return,
+            }
+        }
+    });
+    // First write prompts once; Always is tapped.
+    agent::perform(
+        &mut context,
+        &call("file.write", json!({"path":"one.txt","content":"one"})),
+        false,
+        false,
+        &send,
+    )
+    .await
+    .unwrap();
+    assert!(f.work.join("one.txt").exists());
+    // A different path must not prompt again.
+    let second = tokio::time::timeout(
+        Duration::from_secs(10),
+        agent::perform(
+            &mut context,
+            &call("file.write", json!({"path":"two.txt","content":"two"})),
+            false,
+            false,
+            &send,
+        ),
+    )
+    .await
+    .expect("second call must not wait for approval");
+    second.unwrap();
+    assert!(f.work.join("two.txt").exists());
+    // A different tool must not prompt either.
+    let third = tokio::time::timeout(
+        Duration::from_secs(10),
+        agent::perform(
+            &mut context,
+            &call("memory.save", json!({"content":"task note"})),
+            false,
+            false,
+            &send,
+        ),
+    )
+    .await
+    .expect("third call must not wait for approval");
+    third.unwrap();
+    reviewer.join().unwrap();
+    assert_eq!(
+        prompts.load(Ordering::SeqCst),
+        1,
+        "one Always tap must cover the whole task"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1311,54 +1400,69 @@ async fn desktop_agent_repairs_printed_calls_without_executing_them() {
 
 #[tokio::test]
 async fn desktop_agent_requests_browser_approval_before_contacting_provider() {
-    let fixture = Fixture::new();
-    let (_store, run) = fixture.run();
-    let url = "https://example.invalid/post?id=1";
-    let (events, receiver) = mpsc::channel();
-    let (_cancel, watch) = tokio::sync::watch::channel(false);
-    let response = async {
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                if let Ok(Event::Permission {
-                    tool,
-                    arguments,
-                    response,
-                    ..
-                }) = receiver.try_recv()
-                {
-                    assert_eq!(tool, "browser.navigate");
-                    assert_eq!(arguments["arguments"]["url"], url);
-                    response.send(agent::Approval::Deny).unwrap();
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-    };
-    let (result, _) = tokio::join!(
-        agent::run(
-            config("http://127.0.0.1:1".into()),
-            vec![Message {
-                role: "user".into(),
-                content: url.into()
-            }],
-            Options {
-                workspace: fixture.work.clone(),
-                full_access: true,
-                conversational: true,
-                desktop_browser: true,
-                ..Default::default()
-            },
-            fixture.db.clone(),
-            run,
-            watch,
-            events,
+    for (prompt, url) in [
+        (
+            "https://example.invalid/post?id=1",
+            "https://example.invalid/post?id=1",
         ),
-        response,
-    );
-    assert!(result.unwrap_err().to_string().contains("Action denied"));
+        (
+            "buka firefox masuk ke x lalu cari airdrop terbaru",
+            "https://x.com/search?q=airdrop&f=live",
+        ),
+        (
+            "open chrome search x for #Rust",
+            "https://x.com/search?q=%23rust&f=live",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let (_store, run) = fixture.run();
+
+        let (events, receiver) = mpsc::channel();
+        let (_cancel, watch) = tokio::sync::watch::channel(false);
+        let response = async {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Ok(Event::Permission {
+                        tool,
+                        arguments,
+                        response,
+                        ..
+                    }) = receiver.try_recv()
+                    {
+                        assert_eq!(tool, "browser.navigate");
+                        assert_eq!(arguments["arguments"]["url"], url);
+                        response.send(agent::Approval::Deny).unwrap();
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        };
+        let (result, _) = tokio::join!(
+            agent::run(
+                config("http://127.0.0.1:1".into()),
+                vec![Message {
+                    role: "user".into(),
+                    content: prompt.into()
+                }],
+                Options {
+                    workspace: fixture.work.clone(),
+                    full_access: true,
+                    conversational: true,
+                    desktop_browser: true,
+                    ..Default::default()
+                },
+                fixture.db.clone(),
+                run,
+                watch,
+                events,
+            ),
+            response,
+        );
+        assert!(result.unwrap_err().to_string().contains("Action denied"));
+    }
 }
 
 #[tokio::test]
@@ -1473,4 +1577,908 @@ async fn refusal_audit_marks_only_active_executor_requests() {
             active
         );
     }
+}
+
+#[tokio::test]
+async fn workers_inspect_separate_workspace_files() {
+    let fixture = Fixture::new();
+    let (_, run) = fixture.run();
+    fs::write(fixture.work.join("a"), "alpha-evidence").unwrap();
+    fs::write(fixture.work.join("b"), "beta-evidence").unwrap();
+    let server = Mock::new(|body| {
+        let system = body["messages"][0]["content"].as_str().unwrap();
+        let context = body["messages"].to_string();
+        let content = if system.contains("Qyroq Planner") || system.contains("Qyroq Reviewer") {
+            if context.contains("Your assignments") {
+                let planner = system.contains("Qyroq Planner");
+                assert_eq!(context.contains("alpha-evidence"), planner);
+                assert_eq!(context.contains("Research: compare"), planner);
+                assert_eq!(context.contains("Verification: identify"), !planner);
+                assert_eq!(context.contains("PLAN_PRIVATE_TASK"), planner);
+                assert_eq!(context.contains("REVIEW_PRIVATE_TASK"), !planner);
+                assert_eq!(context.contains("beta-evidence"), !planner);
+                "verified excerpt".to_owned()
+            } else {
+                "initial".to_owned()
+            }
+        } else if context.matches("verified excerpt").count() == 2 {
+            json!({"kind":"done","success":true,"summary":"both checked"}).to_string()
+        } else {
+            json!({"kind":"tool","name":"agent.delegate","arguments":{"planner_role":"research","reviewer_role":"verification","planner":"PLAN_PRIVATE_TASK","planner_path":"a","reviewer":"REVIEW_PRIVATE_TASK","reviewer_path":"b"}}).to_string()
+        };
+        json!({"message":{"content":content},"prompt_eval_count":50,"eval_count":10})
+    });
+    let (events, _) = mpsc::channel();
+    let (_cancel, watch) = tokio::sync::watch::channel(false);
+    let reply = agent::run(
+        config(server.url.clone()),
+        vec![Message {
+            role: "user".into(),
+            content: "Check two files".into(),
+        }],
+        Options {
+            workspace: fixture.work.clone(),
+            team: true,
+            desktop_browser: true,
+            conversational: true,
+            full_access: true,
+            max_tokens: 200000,
+            ..Default::default()
+        },
+        fixture.db.clone(),
+        run,
+        watch,
+        events,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply.content, "both checked");
+}
+
+#[tokio::test]
+async fn learned_procedure_persists_only_for_its_agent() {
+    let fixture = Fixture::new();
+    let (store, run) = fixture.run();
+    let mut context = fixture.context(run);
+    context.desktop_browser = true;
+    let session = store.session_for_run(run).unwrap();
+    let learn = call(
+        "skill.learn",
+        json!({"name":"checks","content":"Verify the saved report"}),
+    );
+    context.execute(&learn, 1).await.unwrap();
+    assert!(context.execute(&learn, 2).await.is_err());
+    let reopened = Store::open(&fixture.db).unwrap();
+    assert!(
+        qyroq_core::agent_files::system_section(&reopened, session)
+            .unwrap()
+            .contains("Verify the saved report")
+    );
+    let other = store.create_session().unwrap();
+    assert!(
+        !qyroq_core::agent_files::system_section(&reopened, other)
+            .unwrap()
+            .contains("Verify the saved report")
+    );
+}
+
+#[tokio::test]
+async fn workers_choose_their_own_workspace_files() {
+    let fixture = Fixture::new();
+    let (_, run) = fixture.run();
+    fs::write(fixture.work.join("a"), "alpha-evidence").unwrap();
+    fs::write(fixture.work.join("b"), "beta-evidence").unwrap();
+    let server = Mock::new(|body| {
+        let system = body["messages"][0]["content"].as_str().unwrap();
+        let context = body["messages"].to_string();
+        let content = if system.contains("Qyroq Planner") || system.contains("Qyroq Reviewer") {
+            if context.contains("Read budget exhausted") {
+                let planner = system.contains("Qyroq Planner");
+                assert_eq!(context.contains("alpha-evidence"), planner);
+
+                assert_eq!(context.contains("beta-evidence"), !planner);
+                "verified excerpt".to_owned()
+            } else {
+                json!({"read":if system.contains("Qyroq Planner") {"a"} else {"b"}}).to_string()
+            }
+        } else if context.matches("verified excerpt").count() == 2 {
+            json!({"kind":"done","success":true,"summary":"both checked"}).to_string()
+        } else {
+            panic!("Worker evidence missing")
+        };
+        json!({"message":{"content":content},"prompt_eval_count":50,"eval_count":10})
+    });
+    let (events, _) = mpsc::channel();
+    let (_cancel, watch) = tokio::sync::watch::channel(false);
+    let reply = agent::run(
+        config(server.url.clone()),
+        vec![Message {
+            role: "user".into(),
+            content: "Check two files".into(),
+        }],
+        Options {
+            workspace: fixture.work.clone(),
+            team: true,
+            desktop_browser: true,
+            conversational: true,
+            full_access: true,
+            max_tokens: 200000,
+            ..Default::default()
+        },
+        fixture.db.clone(),
+        run,
+        watch,
+        events,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply.content, "both checked");
+}
+
+#[tokio::test]
+async fn report_is_readable_and_does_not_overwrite() {
+    let f = Fixture::new();
+    let (store, run) = f.run();
+    let mut context = f.context(run);
+    let report = call(
+        "report.pdf",
+        json!({"path":"test.pdf","content":"BTC — laporan\nData simulasi"}),
+    );
+    let action = store
+        .action_begin(run, &report.name, &report.arguments)
+        .unwrap();
+    context.execute(&report, action).await.unwrap();
+    let result = std::process::Command::new("/usr/bin/pdftotext")
+        .arg(f.work.join("test.pdf"))
+        .arg("-")
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    assert!(
+        String::from_utf8(result.stdout)
+            .unwrap()
+            .contains("BTC — laporan")
+    );
+    let other = store
+        .action_begin(run, &report.name, &report.arguments)
+        .unwrap();
+    assert!(context.execute(&report, other).await.is_err());
+}
+
+#[tokio::test]
+async fn empty_replies_after_pdf_retry_only_inference() {
+    let f = Fixture::new();
+    let (store, run) = f.run();
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let requests = count.clone();
+    let server = Mock::new(move |body| {
+        let n = requests.fetch_add(1, Ordering::SeqCst);
+        if n > 0 {
+            assert!(body["messages"].to_string().contains("Saved "));
+        }
+        let text=match n{
+            0=>json!({"kind":"tool","name":"report.pdf","arguments":{"path":"ihsg.pdf","content":"IHSG simulasi"}}).to_string(),
+            1|2=>String::new(),
+            _=>json!({"kind":"done","summary":"Laporan selesai","success":true}).to_string(),
+        };
+        json!({"message":{"content":text},"done":true,"prompt_eval_count":45,"eval_count":12})
+    });
+    let (tx, rx) = mpsc::channel();
+    let monitor = std::thread::spawn(move || {
+        let mut log = Vec::new();
+        for event in rx {
+            match event {
+                Event::Permission { response, tool, .. } => {
+                    assert_eq!(tool, "report.pdf");
+                    response.send(agent::Approval::Allow).unwrap();
+                }
+                Event::Progress(status) => log.push(status),
+                _ => {}
+            }
+        }
+        log.join("\n")
+    });
+    let (_keep, watch) = tokio::sync::watch::channel(false);
+    let result = agent::run(
+        config(server.url.clone()),
+        vec![Message {
+            role: "user".into(),
+            content: "Buat PDF IHSG dari data simulasi".into(),
+        }],
+        Options {
+            workspace: f.work.clone(),
+            desktop_browser: true,
+            full_access: true,
+            max_tokens: 200000,
+            ..Default::default()
+        },
+        f.db.clone(),
+        run,
+        watch,
+        tx,
+    )
+    .await
+    .unwrap();
+    let log = monitor.join().unwrap();
+    assert!(
+        log.contains("Creating and verifying PDF · ihsg.pdf · completed"),
+        "{log}"
+    );
+    assert!(log.contains("retrying 2/2"));
+    assert!(!log.contains("microUSD"));
+    assert!(result.content.contains("Laporan selesai"));
+    assert_eq!(store.action_count(run).unwrap(), 1);
+    assert_eq!(count.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn empty_worker_does_not_stop_executor() {
+    let f = Fixture::new();
+    let (_, run) = f.run();
+    let server = Mock::new(|body| {
+        let system = body["messages"][0]["content"].as_str().unwrap();
+        let text = if system.contains("Qyroq Planner") {
+            String::new()
+        } else if system.contains("Qyroq Reviewer") {
+            "review available".into()
+        } else {
+            let history = body["messages"].to_string();
+            assert!(history.contains("No usable reply") && history.contains("review available"));
+            json!({"kind":"done","success":true,"summary":"Executor continued"}).to_string()
+        };
+        json!({"message":{"content":text},"done":true,"prompt_eval_count":42,"eval_count":1})
+    });
+    let (tx, _rx) = mpsc::channel();
+    let (_keep, watch) = tokio::sync::watch::channel(false);
+    let reply = agent::run(
+        config(server.url.clone()),
+        vec![Message {
+            role: "user".into(),
+            content: "Explain the data".into(),
+        }],
+        Options {
+            workspace: f.work.clone(),
+            team: true,
+            conversational: true,
+            full_access: true,
+            max_tokens: 200000,
+            ..Default::default()
+        },
+        f.db.clone(),
+        run,
+        watch,
+        tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply.content, "Executor continued");
+}
+
+#[tokio::test]
+async fn last_step_report_can_be_summarized_but_cannot_grant_an_extra_action() {
+    for extra_tool in [false, true] {
+        let f = Fixture::new();
+        let (store, run) = f.run();
+        let server = Mock::new(move |body| {
+            let system = body["messages"][0]["content"].as_str().unwrap();
+            assert!(system.contains("report.pdf {path,content}"));
+            let answer = if system.contains("Final summary only") {
+                if extra_tool {
+                    json!({"kind":"tool","name":"file.write","arguments":{"path":"extra","content":"blocked"}})
+                } else {
+                    json!({"kind":"done","success":true,"summary":"crypto.pdf saved"})
+                }
+            } else {
+                json!({"kind":"tool","name":"report.pdf","arguments":{"path":"crypto.pdf","content":format!("Simulasi BTC\nhttps://example.org/{}", "a".repeat(350))}})
+            };
+            json!({"message":{"content":answer.to_string()},"done":true,"prompt_eval_count":42,"eval_count":14})
+        });
+        let (tx, rx) = mpsc::channel();
+        let approve = std::thread::spawn(move || {
+            for event in rx {
+                if let Event::Permission { tool, response, .. } = event {
+                    assert_eq!(tool, "report.pdf");
+                    response.send(agent::Approval::Always).unwrap();
+                }
+            }
+        });
+        let (_keep, watch) = tokio::sync::watch::channel(false);
+        let reply = agent::run(
+            config(server.url.clone()),
+            vec![Message {
+                role: "user".into(),
+                content: "Buat PDF crypto".into(),
+            }],
+            Options {
+                workspace: f.work.clone(),
+                desktop_browser: true,
+                full_access: true,
+                conversational: true,
+                max_tokens: 200000,
+                max_steps: 1,
+                ..Default::default()
+            },
+            f.db.clone(),
+            run,
+            watch,
+            tx,
+        )
+        .await;
+        approve.join().unwrap();
+        assert_eq!(store.action_count(run).unwrap(), 1);
+        assert!(!f.work.join("extra").exists());
+        assert!(
+            fs::read(f.work.join("crypto.pdf"))
+                .unwrap()
+                .starts_with(b"%PDF-")
+        );
+        if extra_tool {
+            assert!(reply.unwrap_err().to_string().contains("crypto.pdf"));
+        } else {
+            assert!(reply.unwrap().content.contains("crypto.pdf saved"));
+        }
+    }
+}
+
+#[test]
+fn desktop_budgets_follow_task_complexity() {
+    use qyroq_core::hybrid::{TaskLevel, classify, desktop_level};
+    let level = |goal: &str| desktop_level(goal, classify(goal, 0, 0), false);
+    assert_eq!(level("buka Telegram").limits().0, 3);
+    assert_eq!(
+        level("buka aplikasi kalkulator dan ketik 1+1"),
+        TaskLevel::Low
+    );
+    assert_eq!(
+        level("tambahkan scrypt baru,translate bahasa indonesia ke inggris"),
+        TaskLevel::High
+    );
+    assert_eq!(level("buka Telegram dan chat Rina"), TaskLevel::Medium);
+    assert_eq!(level("/team audit seluruh repo").limits().0, 48);
+}
+
+#[tokio::test]
+async fn batch_reads_are_scoped_and_ordered() {
+    let f = Fixture::new();
+    let (store, run) = f.run();
+    fs::write(f.work.join("a"), "first-reading").unwrap();
+    fs::write(f.work.join("b"), "second-reading").unwrap();
+    fs::write(f.root.join("outside"), "hidden-reading").unwrap();
+    let server = Mock::new(|body| {
+        let history = body["messages"].to_string();
+        let response = if history.contains("first-reading") {
+            assert!(!history.contains("hidden-reading"));
+            assert!(history.find("first-reading") < history.find("second-reading"));
+            json!({"kind":"done","success":true,"summary":"checked"})
+        } else {
+            json!({"kind":"tool","name":"agent.batch","arguments":{"paths":["a","b","../outside"]}})
+        };
+        json!({"message":{"content":response.to_string()},"done":true,"prompt_eval_count":31,"eval_count":8})
+    });
+    let (tx, _rx) = mpsc::channel();
+    let (_stop, watch) = tokio::sync::watch::channel(false);
+    let answer = agent::run(
+        config(server.url.clone()),
+        vec![Message {
+            role: "user".into(),
+            content: "Compare notes".into(),
+        }],
+        Options {
+            workspace: f.work.clone(),
+            max_tokens: 200000,
+            desktop_browser: true,
+            access_mode: agent::AccessMode::ReadOnly,
+            ..Default::default()
+        },
+        f.db.clone(),
+        run,
+        watch,
+        tx,
+    )
+    .await
+    .unwrap();
+    assert!(answer.content.contains("checked"));
+    assert_eq!(store.action_count(run).unwrap(), 3);
+    assert!(store.action_overview(run).unwrap().contains("failed"));
+}
+
+#[tokio::test]
+async fn resume_blocks_uncertain_click_even_with_new_id() {
+    let f = Fixture::new();
+    let (store, run) = f.run();
+    let session = store.session_for_run(run).unwrap();
+    let _ctx = f.context(run);
+    let id = store
+        .action_begin(run, "desktop.activate", &json!({"id":17}))
+        .unwrap();
+    store.action_state(id, "started", "").unwrap();
+    store.interrupt_run(run, "power loss").unwrap();
+    let next = store.resume_run(session, "integration").unwrap();
+    assert_eq!(store.messages(session).unwrap().len(), 1);
+    let server = Mock::new(|body| {
+        let response = if body["messages"].to_string().contains("Resume blocked") {
+            json!({"kind":"done","success":false,"summary":"Needs review"})
+        } else {
+            json!({"kind":"tool","name":"desktop.activate","arguments":{"id":99}})
+        };
+        json!({"message":{"content":response.to_string()},"done":true,"prompt_eval_count":31,"eval_count":8})
+    });
+    let (tx, rx) = mpsc::channel();
+    let (_stop, watch) = tokio::sync::watch::channel(false);
+    let error = agent::run(
+        config(server.url.clone()),
+        vec![Message {
+            role: "user".into(),
+            content: "integration".into(),
+        }],
+        Options {
+            workspace: f.work.clone(),
+            max_tokens: 200000,
+            desktop_browser: true,
+            resuming: true,
+            ..Default::default()
+        },
+        f.db.clone(),
+        next,
+        watch,
+        tx,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("Needs review"), "{error}");
+    assert!(store.action_overview(next).unwrap().contains("denied"));
+    assert!(
+        rx.try_iter()
+            .all(|e| !matches!(e, Event::Permission { .. }))
+    );
+}
+
+#[tokio::test]
+async fn high_team_requires_plan_and_batched_evidence() {
+    let f = Fixture::new();
+    let (store, run) = f.run();
+    fs::write(f.work.join("first"), "observed-a").unwrap();
+    fs::write(f.work.join("second"), "observed-b").unwrap();
+    let server = Mock::new(|body| {
+        let system = body["messages"][0]["content"].as_str().unwrap();
+        let history = body["messages"].to_string();
+        let content = if system.contains("Qyroq Planner") {
+            "compare both notes".into()
+        } else if system.contains("Qyroq Reviewer") {
+            "check two sources".into()
+        } else if history.contains("observed-a")
+            && history.contains("observed-b")
+            && history.contains("TOOL RESULT")
+        {
+            json!({"kind":"done","success":true,"summary":"Evidence checked"}).to_string()
+        } else if history.contains("Next milestone") {
+            json!({"kind":"tool","name":"agent.batch","arguments":{"paths":["first","second"]}})
+                .to_string()
+        } else if history.contains("Register agent.plan with observable checks first") {
+            json!({"kind":"tool","name":"agent.plan","arguments":{"steps":[{"role":"research","tool":"file.read","target":"first","expect":"observed-a"},{"role":"research","tool":"file.read","target":"second","expect":"observed-b"}]}}).to_string()
+        } else {
+            assert!(
+                history.contains("compare both notes") && history.contains("check two sources")
+            );
+            json!({"kind":"done","success":true,"summary":"premature"}).to_string()
+        };
+        json!({"message":{"content":content},"prompt_eval_count":42,"eval_count":1})
+    });
+    let (tx, _rx) = mpsc::channel();
+    let (_keep, watch) = tokio::sync::watch::channel(false);
+    let reply = agent::run(
+        config(server.url.clone()),
+        vec![Message {
+            role: "user".into(),
+            content: "Compare notes".into(),
+        }],
+        Options {
+            workspace: f.work.clone(),
+            team: true,
+            max_steps: 48,
+            desktop_browser: true,
+            conversational: true,
+            full_access: true,
+            max_tokens: 200000,
+            ..Default::default()
+        },
+        f.db.clone(),
+        run,
+        watch,
+        tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply.content, "Evidence checked");
+    assert_eq!(
+        store
+            .action_overview(run)
+            .unwrap()
+            .matches("agent.verify")
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn chat_is_one_turn_and_never_dispatches_actions() {
+    for answer in [
+        "Halo juga!",
+        r#"{"kind":"tool","name":"file.list","arguments":{"path":"."}}"#,
+    ] {
+        let f = Fixture::new();
+        let (store, run) = f.run();
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let requests = count.clone();
+        let server = Mock::new(move |body| {
+            requests.fetch_add(1, Ordering::SeqCst);
+            assert!(!body.to_string().contains("Available tools:"));
+            json!({"message":{"content":answer},"done":true,"prompt_eval_count":45,"eval_count":12})
+        });
+        let (tx, rx) = mpsc::channel();
+        let (_keep, watch) = tokio::sync::watch::channel(false);
+        let result = agent::run(
+            config(server.url.clone()),
+            vec![Message {
+                role: "user".into(),
+                content: "hallo".into(),
+            }],
+            Options {
+                workspace: f.work.clone(),
+                desktop_browser: true,
+                conversational: true,
+                full_access: true,
+                allow_reads: true,
+                ..Default::default()
+            },
+            f.db.clone(),
+            run,
+            watch,
+            tx,
+        )
+        .await;
+        if answer.starts_with('{') {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result.unwrap().content, answer);
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(store.action_overview(run).unwrap(), "[]");
+        assert!(
+            !rx.try_iter()
+                .any(|event| matches!(event, Event::Permission { .. }))
+        );
+    }
+}
+
+#[test]
+fn attachment_half_gib_is_paged_and_bound_to_the_open_file() {
+    use qyroq_core::{
+        attachments::LIMIT,
+        provider::vision::{Attachment, read_attachment},
+    };
+    use std::io::{Seek, SeekFrom, Write};
+    let f = Fixture::new();
+    let path = f.work.join("large.txt");
+    let mut file = fs::File::create(&path).unwrap();
+    file.seek(SeekFrom::Start(LIMIT - 4)).unwrap();
+    file.write_all(b"tail").unwrap();
+    let Attachment::Document(doc) = read_attachment(&path, 0).unwrap() else {
+        panic!()
+    };
+    fs::rename(&path, f.work.join("moved")).unwrap();
+    fs::write(&path, "other").unwrap();
+    assert!(
+        doc.page(&json!({"offset":LIMIT-4}))
+            .unwrap()
+            .ends_with("tail")
+    );
+    file.set_len(LIMIT + 1).unwrap();
+    assert!(doc.page(&json!({})).is_err());
+    assert!(read_attachment(&f.work.join("moved"), 0).is_err());
+}
+
+#[tokio::test]
+async fn zip_skills_require_approval_and_install_once_in_current_session() {
+    use qyroq_core::{
+        agent_files,
+        provider::vision::{Attachment, read_attachment},
+    };
+    use std::io::Write;
+    let f = Fixture::new();
+    let path = f.work.join("skills.zip");
+    let mut z = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+    z.start_file(
+        "skills/alpha/SKILL.md",
+        zip::write::SimpleFileOptions::default(),
+    )
+    .unwrap();
+    z.write_all(b"hello").unwrap();
+    z.finish().unwrap();
+    let Attachment::Document(doc) = read_attachment(&path, 0).unwrap() else {
+        panic!()
+    };
+    assert!(
+        doc.page(&json!({}))
+            .unwrap()
+            .contains("skills/alpha/SKILL.md")
+    );
+    assert!(
+        doc.page(&json!({"entry":"skills/alpha/SKILL.md"}))
+            .unwrap()
+            .ends_with("hello")
+    );
+    let (store, run) = f.run();
+    let session = store.session_for_run(run).unwrap();
+    let other = store.create_session().unwrap();
+    for (i, choice) in [
+        agent::Approval::Deny,
+        agent::Approval::Allow,
+        agent::Approval::Allow,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run = if i == 0 {
+            run
+        } else {
+            store.begin_run(session, "add skill").unwrap()
+        };
+        let (tx, rx) = mpsc::channel();
+        let reviewer = std::thread::spawn(move || {
+            for event in rx {
+                if let Event::Permission { response, tool, .. } = event {
+                    assert_eq!(tool, "skill.bundle");
+                    response.send(choice).unwrap();
+                    return;
+                }
+            }
+            panic!("no approval")
+        });
+        let (_keep, watch) = tokio::sync::watch::channel(false);
+        let response = agent::run(
+            config("http://127.0.0.1:1".into()),
+            vec![Message {
+                role: "user".into(),
+                content: "add skill\n<attached-file id=0 kind=zip></attached-file>".into(),
+            }],
+            Options {
+                workspace: f.work.clone(),
+                desktop_browser: true,
+                session,
+                documents: vec![doc.clone()],
+                ..Default::default()
+            },
+            f.db.clone(),
+            run,
+            watch,
+            tx,
+        )
+        .await;
+        reviewer.join().unwrap();
+        assert_eq!(response.is_ok(), i > 0, "{:?}", response.err());
+        assert_eq!(
+            agent_files::list_skills(&store, session).unwrap().len(),
+            usize::from(i > 0)
+        );
+        assert!(agent_files::list_skills(&store, other).unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn last_file_write_gets_summary_without_repeated_approval() {
+    let f = Fixture::new();
+    let (store, run) = f.run();
+    let server = Mock::new(|body| {
+        let final_turn = body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Final summary only");
+        let response = if final_turn {
+            json!({"kind":"done","success":true,"summary":"saved script"})
+        } else {
+            json!({"kind":"tool","name":"file.write","arguments":{"path":"Translate.py","content":"print(1)"}})
+        };
+        json!({"message":{"content":response.to_string()},"done":true,"prompt_eval_count":42,"eval_count":14})
+    });
+    let (tx, rx) = mpsc::channel();
+    let reviewer = std::thread::spawn(move || {
+        let mut count = 0;
+        for event in rx {
+            if let Event::Permission { response, .. } = event {
+                count += 1;
+                response.send(agent::Approval::Allow).unwrap();
+            }
+        }
+        count
+    });
+    let (_keep, watch) = tokio::sync::watch::channel(false);
+    let response = agent::run(
+        config(server.url.clone()),
+        vec![Message {
+            role: "user".into(),
+            content: "save script".into(),
+        }],
+        Options {
+            workspace: f.work.clone(),
+            desktop_browser: true,
+            full_access: true,
+            conversational: true,
+            max_steps: 2,
+            max_tokens: 200000,
+            ..Default::default()
+        },
+        f.db.clone(),
+        run,
+        watch,
+        tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reviewer.join().unwrap(), 1);
+    assert_eq!(
+        fs::read_to_string(f.work.join("Translate.py")).unwrap(),
+        "print(1)"
+    );
+    assert_eq!(response.content, "saved script");
+    assert_eq!(store.action_count(run).unwrap(), 1);
+}
+
+#[tokio::test]
+async fn hybrid_codespace_lifecycle() {
+    use qyroq_core::hybrid::HybridState;
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let Ok(mode) = std::env::var("QYROQ_TEST_LEASE_CASE") else {
+        let cli = f.root.join("gh");
+        fs::write(&cli,r#"#!/bin/sh
+set -eu
+echo "$*" >> "$XDG_DATA_HOME/trace"
+case "$1 $2" in
+ 'codespace list')
+ if [ "$QYROQ_TEST_LEASE_CASE" = active ]; then
+ echo '[{"name":"already-active","repository":"test/demo","state":"Available"}]'
+ else echo '[]'; fi ;;
+ 'api --method') echo created-space ;;
+ 'codespace ssh')
+ test "$5" = -- && test "$6" = -i && test -f "$7" || exit 8
+ if [ "$QYROQ_TEST_LEASE_CASE" = failure ]; then echo 'Permission denied (publickey)' >&2; exit 255; fi
+ if [ "$QYROQ_TEST_LEASE_CASE" = read ]; then
+   test "$4" = created-space || exit 9
+   case "$*" in
+     *"'cat' 'build-target.txt'") echo remote-target-42 ;;
+     *"'cargo' 'test' '-p' 'remote-target-42'") echo remote-ok ;;
+     *) exit 10 ;;
+   esac
+ else echo remote-ok; fi ;;
+ 'codespace stop') test "$4" = created-space ;;
+ *) exit 23 ;;
+esac
+"#).unwrap();
+        fs::set_permissions(cli, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(f.root.join("secret-tool"), "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(
+            f.root.join("secret-tool"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        for case in ["created", "failure", "active", "read"] {
+            let dir = f.root.join(case);
+            fs::create_dir(&dir).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "hybrid_codespace_lifecycle", "--nocapture"])
+                .env_clear()
+                .env("PATH", format!("{}:/usr/bin:/bin", f.root.display()))
+                .env("XDG_DATA_HOME", &dir)
+                .env("HOME", &dir)
+                .env("QYROQ_TEST_LEASE_CASE", case)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let trace = fs::read_to_string(dir.join("trace")).unwrap();
+            assert_eq!(
+                trace.matches("codespace ssh").count(),
+                if case == "read" { 2 } else { 1 },
+                "{trace}"
+            );
+            if case == "read" {
+                assert_eq!(trace.matches("api --method POST").count(), 1);
+            }
+            assert_eq!(
+                trace.matches("codespace stop").count(),
+                usize::from(case != "active"),
+                "{trace}"
+            );
+            assert_eq!(trace.contains("idle_timeout_minutes=5"), case != "active");
+            assert!(trace.contains("/workspaces/demo"));
+            assert_eq!(
+                fs::metadata(dir.join("qyroq/hybrid/id_ed25519"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        return;
+    };
+    let private = qyroq_core::hybrid::ensure_ssh_key().unwrap();
+    let public = private.with_extension("pub");
+    fs::remove_file(&public).unwrap();
+    qyroq_core::hybrid::ensure_ssh_key().unwrap();
+    let original = fs::read(&public).unwrap();
+    fs::write(&public, "mismatched fixture").unwrap();
+    assert!(qyroq_core::hybrid::ensure_ssh_key().is_err());
+    fs::write(&public, original).unwrap();
+    let (_store, run) = f.run();
+    let read = mode == "read";
+    let server = Mock::new(move |body| {
+        let response = if body["messages"].to_string().contains("remote-ok") {
+            json!({"kind":"done","success":true,"summary":"ok"})
+        } else if read && body["messages"].to_string().contains("remote-target-42") {
+            json!({"kind":"tool","name":"terminal.run","arguments":{"argv":["cargo","test","-p","remote-target-42"]}})
+        } else if read {
+            json!({"kind":"tool","name":"terminal.run","arguments":{"argv":["cat","build-target.txt"]}})
+        } else {
+            json!({"kind":"tool","name":"terminal.run","arguments":{"argv":["touch","should-not-exist"]}})
+        };
+        json!({"message":{"content":response.to_string()},"done":true,"prompt_eval_count":42,"eval_count":14})
+    });
+    let (tx, rx) = mpsc::channel();
+    let reviewer = std::thread::spawn(move || {
+        let mut approvals = 0;
+        for event in rx {
+            if let Event::Permission { response, .. } = event {
+                approvals += 1;
+                response
+                    .send(if read {
+                        agent::Approval::Always
+                    } else {
+                        agent::Approval::Allow
+                    })
+                    .unwrap()
+            }
+        }
+        assert_eq!(approvals, 1);
+    });
+    let (_keep, watch) = tokio::sync::watch::channel(false);
+    let target = HybridState::OnCodespaces {
+        account: "test".into(),
+        repo: "test/demo".into(),
+        codespace: String::new(),
+    }
+    .target();
+    let result = agent::run(
+        config(server.url.clone()),
+        vec![Message {
+            role: "user".into(),
+            content: "build project".into(),
+        }],
+        Options {
+            workspace: f.work.clone(),
+            hybrid: target,
+            full_access: true,
+            desktop_browser: true,
+            conversational: true,
+            max_tokens: 200000,
+            max_steps: 3,
+            ..Default::default()
+        },
+        f.db.clone(),
+        run,
+        watch,
+        tx,
+    )
+    .await;
+    reviewer.join().unwrap();
+    if mode == "failure" {
+        assert!(result.unwrap_err().to_string().contains("refused"))
+    } else {
+        assert_eq!(result.unwrap().content, "ok")
+    }
+    assert!(!f.work.join("should-not-exist").exists());
 }

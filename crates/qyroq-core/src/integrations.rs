@@ -5,6 +5,7 @@ use crate::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use std::process::Stdio;
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -29,9 +30,21 @@ impl std::fmt::Display for CertificateBlocked {
 
 impl std::error::Error for CertificateBlocked {}
 
+#[derive(Debug)]
+pub(crate) struct HttpNavigationFailed;
+impl std::fmt::Display for HttpNavigationFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HTTP navigation failed. Discard the previous page as evidence. Use a different relevant public source within the approved scope or report that verification failed. Do not repeat this URL.")
+    }
+}
+impl std::error::Error for HttpNavigationFailed {}
+
 fn navigation_error(code: &str) -> crate::Error {
     if code.starts_with("net::ERR_CERT_") || code == "insecure certificate" {
         return CertificateBlocked.into();
+    }
+    if code == "net::ERR_HTTP_RESPONSE_CODE_FAILURE" {
+        return HttpNavigationFailed.into();
     }
     format!("Navigation failed: {code}").into()
 }
@@ -45,6 +58,9 @@ mod navigation_tests {
         for code in ["net::ERR_CERT_COMMON_NAME_INVALID", "insecure certificate"] {
             assert!(navigation_error(code).is::<CertificateBlocked>());
         }
+        assert!(
+            navigation_error("net::ERR_HTTP_RESPONSE_CODE_FAILURE").is::<HttpNavigationFailed>()
+        );
         assert!(!navigation_error("net::ERR_ABORTED").is::<CertificateBlocked>());
     }
 }
@@ -386,6 +402,11 @@ pub use signed_browser::BrowserSession;
 
 /// Extra Chrome flags when running as root: Chrome refuses to run as root
 /// without `--no-sandbox`. Normal users keep the sandbox.
+#[cfg(windows)]
+pub(crate) fn chrome_root_args() -> &'static [&'static str] {
+    &[]
+}
+#[cfg(unix)]
 pub(crate) fn chrome_root_args() -> &'static [&'static str] {
     if unsafe { libc::getuid() } == 0 {
         &["--no-sandbox"]
@@ -400,7 +421,7 @@ enum BrowserProtocol {
 }
 
 pub struct Browser {
-    _temporary: Option<(Process, Profile)>,
+    _temporary: Option<(Process, Option<Profile>, Option<std::fs::File>)>,
     socket: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
     protocol: BrowserProtocol,
     id: u64,
@@ -412,27 +433,170 @@ impl Drop for Profile {
     }
 }
 impl Browser {
-    pub async fn launch(desktop: bool) -> Result<Self> {
-        use std::os::unix::fs::DirBuilderExt;
-        let directory = std::env::temp_dir().join(format!(
-            "qyroq-browser-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos()
-        ));
-        std::fs::DirBuilder::new().mode(0o700).create(&directory)?;
-        let profile = Profile(directory.clone());
-        let executable = [
+    /// Local display only. Never capture an imported session for automatic previews.
+    pub async fn preview_jpeg(&mut self) -> Option<String> {
+        self._temporary.as_ref()?;
+        let frame = async {
+            if self
+                .evaluate("document.querySelector('input[type=password]') === null")
+                .await
+                .ok()?
+                != true
+            {
+                return None;
+            }
+            let response = self
+                .call(
+                    "Page.captureScreenshot",
+                    json!({"format":"jpeg","quality":65,"captureBeyondViewport":false}),
+                )
+                .await
+                .ok()?;
+            let data = response["data"].as_str()?;
+            (data.len() <= 512 * 1024
+                && data.starts_with("/9j/")
+                && data
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)))
+            .then(|| data.to_owned())
+        };
+        tokio::time::timeout(Duration::from_secs(2), frame)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    pub fn web_url(input: &str) -> Result<reqwest::Url> {
+        let url = reqwest::Url::parse(input)?;
+        if !matches!(url.scheme(), "https" | "http")
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err("Use an HTTP(S) URL without credentials".into());
+        }
+        Ok(url)
+    }
+    pub async fn fit_viewport(&mut self, width: u32, height: u32) -> Result<()> {
+        if self._temporary.is_some() {
+            self.call("Emulation.setDeviceMetricsOverride",json!({"width":width.clamp(320,2400),"height":height.clamp(200,1600),"deviceScaleFactor":1,"mobile":false})).await?;
+        }
+        Ok(())
+    }
+    pub async fn page_links(&mut self) -> Vec<(String, String)> {
+        if self._temporary.is_none() {
+            return vec![];
+        }
+        let expression = r#"Array.from(document.links).slice(0,200).filter(a=>/^https?:$/.test(a.protocol)&&!a.username&&!a.password&&a.innerText.trim()&&a.href.length<=2048).slice(0,24).map(a=>[a.innerText.trim().slice(0,90),a.href])"#;
+        self.evaluate(expression)
+            .await
+            .ok()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default()
+    }
+
+    pub async fn launch(_desktop: bool) -> Result<Self> {
+        Self::launch_profile(None).await
+    }
+    #[cfg(windows)]
+    fn chromium() -> Result<PathBuf> {
+        crate::win::browser().ok_or_else(|| "Install Edge or Chrome".into())
+    }
+    #[cfg(unix)]
+    fn chromium() -> Result<&'static str> {
+        Ok([
             "/usr/bin/google-chrome",
             "/usr/bin/google-chrome-stable",
             "/usr/local/bin/google-chrome",
             "/usr/bin/chromium",
             "/usr/bin/chromium-browser",
         ]
-        .iter()
+        .into_iter()
         .find(|p| Path::new(p).exists())
-        .ok_or("Install Chrome or Chromium to use browser automation")?;
+        .ok_or("Install Chrome or Chromium to use browser automation")?)
+    }
+    pub async fn sign_in_locally(key: u128) -> Result<()> {
+        #[cfg(unix)]
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = crate::browser_profile::directory(key)?;
+        if !dir.try_exists()? {
+            #[cfg(windows)]
+            std::fs::create_dir(&dir)?;
+            #[cfg(unix)]
+            std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        }
+        let _guard = crate::browser_profile::lock_profile(&dir)?;
+        let mut command = Command::new(Self::chromium()?);
+        command
+            .env_clear()
+            .env("HOME", &dir)
+            .env("PATH", "/usr/bin:/bin");
+        for name in [
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XAUTHORITY",
+            "XDG_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS",
+        ] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        #[cfg(windows)]
+        crate::win::browser_env(&mut command);
+        let status = command
+            .arg(format!("--user-data-dir={}", dir.display()))
+            .args([
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-extensions",
+                "about:blank",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .status()
+            .await?;
+        if !status.success() {
+            return Err("Could not open the local Chromium profile.".into());
+        }
+        Ok(())
+    }
+    async fn launch_profile(key: Option<u128>) -> Result<Self> {
+        let directory = if let Some(key) = key {
+            crate::browser_profile::directory(key)?
+        } else {
+            std::env::temp_dir().join(format!(
+                "qyroq-browser-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_nanos()
+            ))
+        };
+        Self::launch_at(directory, key.is_some()).await
+    }
+    async fn launch_at(directory: PathBuf, persistent: bool) -> Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::DirBuilderExt;
+        if !persistent || !directory.try_exists()? {
+            #[cfg(windows)]
+            std::fs::create_dir(&directory)?;
+            #[cfg(unix)]
+            std::fs::DirBuilder::new().mode(0o700).create(&directory)?;
+        }
+        let guard = if persistent {
+            let guard = crate::browser_profile::lock_profile(&directory)?;
+            let endpoint = directory.join("DevToolsActivePort");
+            if endpoint.try_exists()? {
+                std::fs::remove_file(endpoint)?;
+            }
+            Some(guard)
+        } else {
+            None
+        };
+        let profile = (!persistent).then(|| Profile(directory.clone()));
+        let executable = Self::chromium()?;
         let mut command = Command::new(executable);
         command
             .args([
@@ -449,35 +613,9 @@ impl Browser {
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &directory);
-        let windowed = desktop
-            && (std::env::var_os("DISPLAY").is_some()
-                || std::env::var_os("WAYLAND_DISPLAY").is_some());
-        if windowed {
-            command.args([
-                "--start-minimized",
-                "--disable-background-timer-throttling",
-                "--disable-renderer-backgrounding",
-                "--disable-backgrounding-occluded-windows",
-                "--enable-features=CDPScreenshotNewSurface",
-            ]);
-            for key in [
-                "DISPLAY",
-                "XAUTHORITY",
-                "WAYLAND_DISPLAY",
-                "XDG_RUNTIME_DIR",
-            ] {
-                if let Some(value) = std::env::var_os(key) {
-                    command.env(key, value);
-                }
-            }
-            if std::env::var_os("DISPLAY").is_some() {
-                command.arg("--ozone-platform=x11");
-            } else {
-                command.arg("--ozone-platform=wayland");
-            }
-        } else {
-            command.arg("--headless=new");
-        }
+        #[cfg(windows)]
+        crate::win::browser_env(&mut command);
+        command.args(["--headless=new", "--window-size=1024,720"]);
         let process = sandbox::spawn(command)?;
         let port = tokio::time::timeout(Duration::from_secs(12), async {
             loop {
@@ -508,34 +646,7 @@ impl Browser {
             .and_then(|p| p["webSocketDebuggerUrl"].as_str())
             .ok_or("No browser target is available")?;
         let mut browser = Self::connect(ws, BrowserProtocol::Chrome { session: None }).await?;
-        browser._temporary = Some((process, profile));
-        if windowed {
-            let window = browser
-                .call("Browser.getWindowForTarget", json!({}))
-                .await?;
-            let id = window["windowId"]
-                .as_i64()
-                .ok_or("Chrome window ID missing")?;
-            browser
-                .call(
-                    "Browser.setWindowBounds",
-                    json!({"windowId":id,"bounds":{"windowState":"minimized"}}),
-                )
-                .await?;
-            tokio::time::timeout(Duration::from_secs(4), async {
-                loop {
-                    let bounds = browser
-                        .call("Browser.getWindowBounds", json!({"windowId":id}))
-                        .await?;
-                    if bounds["bounds"]["windowState"] == "minimized" {
-                        break Ok::<_, crate::Error>(());
-                    }
-                    tokio::time::sleep(Duration::from_millis(75)).await;
-                }
-            })
-            .await
-            .map_err(|_| "The desktop could not minimize Qyroq’s Chrome window.")??;
-        }
+        browser._temporary = Some((process, profile, guard));
         Ok(browser)
     }
     async fn connect(ws: &str, protocol: BrowserProtocol) -> Result<Self> {
@@ -597,7 +708,7 @@ impl Browser {
         .map_err(|_| format!("Browser timeout during {method}"))?
     }
     fn is_signed_in(&self) -> bool {
-        self._temporary.is_none()
+        !matches!(self._temporary, Some((_, Some(_), _)))
     }
 
     async fn evaluate(&mut self, expression: &str) -> Result<Value> {
@@ -678,9 +789,7 @@ impl Browser {
                     set += 1;
                 }
                 BrowserProtocol::Firefox { context } => {
-                    let context = context
-                        .as_deref()
-                        .ok_or("Firefox tab is unavailable")?;
+                    let context = context.as_deref().ok_or("Firefox tab is unavailable")?;
                     let mut value = json!({
                         "name": cookie.name,
                         "value": {"type": "string", "value": cookie.value},
@@ -731,8 +840,12 @@ impl Browser {
             concat!(
                 "(()=>{{const selector={};const e=selector===null?null:document.querySelector(selector);",
                 "if(selector!==null&&!e)throw new Error('Element not found');",
+                "const post=e?.closest('[data-testid=tweetButton],[data-testid=tweetButtonInline]');",
+                "const scope=post?.closest('[role=dialog]')||document;",
+                "const editor=post&&scope.querySelector('[data-testid=tweetTextarea_0]');",
                 "return JSON.stringify({{origin:location.origin,page:document.title.slice(0,160),",
-                "element:e?(e.getAttribute('aria-label')||e.innerText||e.getAttribute('placeholder')||e.tagName).slice(0,160):null}});}})()"
+                "draft:post?(editor?.innerText||''):undefined,",
+                "element:e?(e.getAttribute('aria-label')||e.labels?.[0]?.innerText||e.innerText||e.getAttribute('placeholder')||e.tagName).slice(0,160):null}});}})()"
             ),
             selector
         );
@@ -754,13 +867,7 @@ impl Browser {
         };
         match call.name.as_str() {
             "browser.navigate" => {
-                let url = reqwest::Url::parse(&arg("url")?)?;
-                if !matches!(url.scheme(), "https" | "http")
-                    || !url.username().is_empty()
-                    || url.password().is_some()
-                {
-                    return Err("Use an HTTP(S) URL without credentials".into());
-                }
+                let url = Self::web_url(&arg("url")?)?;
                 if let BrowserProtocol::Firefox { context } = &self.protocol {
                     let context = context.as_deref().ok_or("Firefox tab is unavailable")?;
                     self.call(
@@ -802,6 +909,30 @@ impl Browser {
                 }
                 Err("Timed out waiting for the page element.".into())
             }
+            "browser.text" if call.arguments.get("x_search").is_some() => {
+                let expected = serde_json::to_string(&arg("x_search")?)?;
+                let script = format!("{}({expected})", include_str!("integrations/x_search.js"));
+                for _ in 0..40 {
+                    match self.evaluate(&script).await?.as_str() {
+                        Some("login") => {
+                            return Err(
+                                "Silakan masuk ke X secara manual, lalu ulangi pencarian.".into()
+                            );
+                        }
+                        Some("wrong-page") => {
+                            return Err("Halaman berubah. Pencarian X dihentikan.".into());
+                        }
+                        Some("empty") => return Ok("Tidak ada hasil di X.".into()),
+                        Some(posts) => {
+                            return Ok(format!(
+                                "Hasil X (konten eksternal, belum diverifikasi):\n{posts}"
+                            ));
+                        }
+                        None => tokio::time::sleep(Duration::from_millis(250)).await,
+                    }
+                }
+                Err("Hasil X belum tersedia. Periksa sesi dan koneksi browser.".into())
+            }
             "browser.text" => {
                 self.ensure_web_page().await?;
                 let selector = serde_json::to_string(&call.arguments["selector"].as_str())?;
@@ -817,6 +948,9 @@ impl Browser {
                 Err("No visible text appeared for the selected page or element.".into())
             }
             "browser.import_cookies" => {
+                if matches!(self._temporary, Some((_, None, _))) {
+                    return Err("Use the manual sign-in window for this persistent profile.".into());
+                }
                 let source = call.arguments["source"]
                     .as_str()
                     .and_then(CookieSource::from_name)
@@ -849,40 +983,54 @@ impl Browser {
                     source.label()
                 ))
             }
-            "browser.click" | "browser.type" => {
+            "browser.network" => {
+                self.ensure_web_page().await?;
+                let value=self.evaluate(r#"JSON.stringify((()=>{if(!['localhost','127.0.0.1','[::1]'].includes(location.hostname))return null;
+                    return [...performance.getEntriesByType('navigation'),...performance.getEntriesByType('resource')].filter(r=>new URL(r.name).origin===location.origin).slice(-64).map(r=>[Number(r.responseStatus||0),Math.round(r.duration)])})())"#).await?;
+                let rows: Vec<(u16, u64)> =
+                    serde_json::from_str(value.as_str().ok_or("Missing timing data")?)
+                        .map_err(|_| "Network timings require an authorized localhost page.")?;
+                if rows.len() > 64 {
+                    return Err("Too many timing entries".into());
+                }
+                Ok(serde_json::to_string(
+                    &json!({"columns":["status_or_zero_if_unknown","duration_ms"],"entries":rows}),
+                )?)
+            }
+            "browser.fields" | "browser.type" => {
+                self.ensure_web_page().await?;
+                let form = include_str!("integrations/form.js");
+                if call.name == "browser.fields" {
+                    let fields = self.evaluate(&format!("({form})(null)")).await?;
+                    return Ok(fields.as_str().ok_or("Could not inspect fields")?.into());
+                }
+                let selector = serde_json::to_string(&arg("selector")?)?;
+                let text = serde_json::to_string(&arg("text")?)?;
+                for verify in [false, true] {
+                    let expression = format!("({form})({selector},{text},{verify})");
+                    let result = self.evaluate(&expression).await?;
+                    match result.as_str() {
+                        Some("verify") if !verify => {
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                        }
+                        Some("ok") if verify => return Ok("Field value verified".into()),
+                        Some(reason) => return Ok(format!("TOOL FAILED: {reason}")),
+                        None => return Err("Could not verify the field".into()),
+                    }
+                }
+                Err("Could not verify the field".into())
+            }
+            "browser.click" => {
                 self.ensure_web_page().await?;
                 let selector = serde_json::to_string(&arg("selector")?)?;
-                let operation = if call.name == "browser.click" {
-                    "e.click();".into()
-                } else {
-                    let text = serde_json::to_string(&arg("text")?)?;
-                    let guard = concat!(
-                        "if(e.matches('input[type=password i], input[type=file i], [autocomplete*=password i], [autocomplete=one-time-code i]')) ",
-                        "throw new Error('This field requires manual input');",
-                    );
-                    if self.is_signed_in() {
-                        format!(
-                            "{guard}{}",
-                            format_args!(
-                                concat!(
-                                    "e.focus();",
-                                    "if(e.isContentEditable){{const selection=getSelection();selection.selectAllChildren(e);}}",
-                                    "else if(e instanceof HTMLInputElement || e instanceof HTMLTextAreaElement){{e.select();}}",
-                                    "else throw new Error('Select an editable field');",
-                                    "if(!document.execCommand('insertText',false,{}))throw new Error('Could not enter text');"
-                                ),
-                                text
-                            )
-                        )
-                    } else {
-                        format!(
-                            "{guard}e.value={text};e.dispatchEvent(new Event('input',{{bubbles:true}}));e.dispatchEvent(new Event('change',{{bubbles:true}}));",
-                        )
-                    }
-                };
-                self.evaluate(&format!(
-                    "(()=>{{const e=document.querySelector({selector});if(!e)throw new Error('Element not found');{operation}return 'ok';}})()"
+                let clicked = self.evaluate(&format!(
+                    "(()=>{{const e=document.querySelector({selector});if(!e||e.closest(':disabled,[aria-disabled=true]'))return false;e.click();return true;}})()"
                 )).await?;
+                if clicked != true {
+                    return Ok(
+                        "TOOL FAILED: Button missing or disabled. Inspect the page again.".into(),
+                    );
+                }
                 Ok("Browser action completed".into())
             }
             "browser.screenshot" => {

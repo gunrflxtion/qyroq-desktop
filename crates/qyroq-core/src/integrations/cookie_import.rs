@@ -79,7 +79,11 @@ pub fn chrome_running() -> bool {
         std::fs::read_to_string(entry.path().join("comm")).is_ok_and(|name| {
             matches!(
                 name.trim(),
-                "chrome" | "google-chrome" | "google-chrome-stable" | "chromium" | "chromium-browser"
+                "chrome"
+                    | "google-chrome"
+                    | "google-chrome-stable"
+                    | "chromium"
+                    | "chromium-browser"
             )
         })
     })
@@ -103,7 +107,10 @@ pub fn copy_chrome_cookies(dedicated: &Path) -> Result<usize> {
     std::fs::create_dir_all(&target_dir)?;
     let target = target_dir.join("Cookies");
     if target.is_file() {
-        return Err("The dedicated Chrome profile already has cookies. Remove them first to re-import.".into());
+        return Err(
+            "The dedicated Chrome profile already has cookies. Remove them first to re-import."
+                .into(),
+        );
     }
     std::fs::copy(&live, &target)?;
     let connection = rusqlite::Connection::open(&target)?;
@@ -154,7 +161,9 @@ pub fn firefox_profile_dir() -> Result<PathBuf> {
     } else if let Some(path) = current_path {
         first_path.get_or_insert(path);
     }
-    let relative = default_path.or(first_path).ok_or("No Firefox profile was found.")?;
+    let relative = default_path
+        .or(first_path)
+        .ok_or("No Firefox profile was found.")?;
     let path = PathBuf::from(&relative);
     Ok(if path.is_absolute() {
         path
@@ -171,9 +180,7 @@ fn host_matches(host: &str, domains: &[String]) -> bool {
     domains.iter().any(|domain| {
         let domain = domain.trim().trim_start_matches('.').to_ascii_lowercase();
         host.eq_ignore_ascii_case(&domain)
-            || host
-                .to_ascii_lowercase()
-                .ends_with(&format!(".{domain}"))
+            || host.to_ascii_lowercase().ends_with(&format!(".{domain}"))
     })
 }
 

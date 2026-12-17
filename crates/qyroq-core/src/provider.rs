@@ -63,6 +63,16 @@ pub async fn complete(config: Config, messages: Vec<Message>) -> Result<Reply> {
     complete_with_system(config, messages, SYSTEM_PROMPT, None).await
 }
 
+#[cfg(windows)]
+pub async fn api_key(provider: Provider) -> Result<String> {
+    if let Ok(key) = std::env::var("QYROQ_API_KEY")
+        && !key.is_empty()
+    {
+        return Ok(key);
+    }
+    crate::win::load(provider.key_name())
+}
+#[cfg(unix)]
 pub async fn api_key(provider: Provider) -> Result<String> {
     if let Ok(key) = std::env::var("QYROQ_API_KEY")
         && !key.is_empty()
@@ -103,6 +113,11 @@ impl Provider {
     }
 }
 
+#[cfg(windows)]
+pub async fn save_key(provider: Provider, key: String) -> Result<()> {
+    crate::win::save(provider.key_name(), &key)
+}
+#[cfg(unix)]
 pub async fn save_key(provider: Provider, key: String) -> Result<()> {
     use tokio::io::AsyncWriteExt;
     if key.trim().is_empty() || key.len() > 16384 {
@@ -221,7 +236,7 @@ async fn send_with_retry(request: reqwest::RequestBuilder) -> Result<reqwest::Re
         }
         return response.map_err(|error| {
             if error.is_timeout() {
-                "The provider request timed out.".into()
+                IncompleteReply("The provider request timed out.").into()
             } else {
                 "Could not reach the provider. Check the endpoint and network.".into()
             }
@@ -254,7 +269,9 @@ async fn transport(
         content: system.clone(),
     }];
     context.extend(messages);
-    if let Some(rt) = red_team {
+    if let Some(rt) = red_team
+        && config.provider != Provider::Ollama
+    {
         rt.apply_prefill(&mut context);
     }
     let ollama = config.provider == Provider::Ollama;
@@ -714,8 +731,16 @@ fn parse_reply(value: &Value, ollama: bool) -> Result<Reply> {
                 .pointer("/choices/0/finish_reason")
                 .and_then(Value::as_str)
                 == Some("length");
+        if !ollama
+            && let Some(message) = value.pointer("/choices/0/message")
+            && (!message["refusal"].is_null()
+                || !message["tool_calls"].is_null()
+                || !message["function_call"].is_null())
+        {
+            return Err("Provider returned a refusal or an unsupported tool request".into());
+        }
         if length_cutoff {
-            return Err("The model used its output limit on reasoning. Select Max or request a shorter response.".into());
+            return Err(IncompleteReply("The model used its output limit on reasoning. Select Max or request a shorter response.").into());
         }
         if matches!(
             value
@@ -725,7 +750,11 @@ fn parse_reply(value: &Value, ollama: bool) -> Result<Reply> {
         ) && value
             .pointer("/choices/0/message")
             .is_some_and(|m| m.is_object() && m["refusal"].is_null() && m["tool_calls"].is_null())
-            || ollama && value["done"] == true && value["message"].is_object()
+            || ollama
+                && value["done"] == true
+                && value["message"].is_object()
+                && value["message"]["tool_calls"].is_null()
+                && value["message"]["refusal"].is_null()
         {
             return Err(IncompleteReply("The provider returned an empty answer.").into());
         }
@@ -744,7 +773,7 @@ fn parse_reply(value: &Value, ollama: bool) -> Result<Reply> {
     }
     .and_then(Value::as_u64);
     Ok(Reply {
-        content: content.into(),
+        content,
         input_tokens: input.unwrap_or(0).min(u32::MAX as u64) as u32,
         output_tokens: output.unwrap_or(0).min(u32::MAX as u64) as u32,
         metered: input.is_some() && output.is_some(),
@@ -827,6 +856,32 @@ async fn model_list(config: Config, key: Option<String>) -> Result<Vec<String>> 
     Ok(names)
 }
 
+#[cfg(windows)]
+pub async fn config_key(config: &Config) -> Result<String> {
+    if let Ok(key) = std::env::var("QYROQ_API_KEY")
+        && !key.is_empty()
+    {
+        return Ok(key);
+    }
+    if let Ok(key) = crate::win::load(&format!(
+        "{}:{}",
+        config.provider.key_name(),
+        config.endpoint.trim_end_matches('/')
+    )) {
+        return Ok(key);
+    }
+    let standard = match config.provider {
+        Provider::OpenAi => "https://api.openai.com/v1",
+        Provider::Anthropic => "https://api.anthropic.com",
+        Provider::Gemini => "https://generativelanguage.googleapis.com/v1beta",
+        _ => "",
+    };
+    if config.endpoint.trim_end_matches('/') == standard {
+        return api_key(config.provider).await;
+    }
+    Err("Save a key for this endpoint in Providers".into())
+}
+#[cfg(unix)]
 pub async fn config_key(config: &Config) -> Result<String> {
     if let Ok(key) = std::env::var("QYROQ_API_KEY")
         && !key.is_empty()
@@ -865,6 +920,18 @@ pub async fn config_key(config: &Config) -> Result<String> {
     }
     Err("API key unavailable for this endpoint; save it in Providers".into())
 }
+#[cfg(windows)]
+pub async fn save_config_key(config: &Config, key: String) -> Result<()> {
+    crate::win::save(
+        &format!(
+            "{}:{}",
+            config.provider.key_name(),
+            config.endpoint.trim_end_matches('/')
+        ),
+        &key,
+    )
+}
+#[cfg(unix)]
 pub async fn save_config_key(config: &Config, key: String) -> Result<()> {
     use tokio::io::AsyncWriteExt;
     if key.trim().is_empty() || key.len() > 16384 {
