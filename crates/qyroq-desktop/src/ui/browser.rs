@@ -374,6 +374,9 @@ impl App {
         .into()
     }
     pub(super) fn browser_settings<'a>(&'a self) -> Element<'a, Message> {
+        if self.session == 0 {
+            return text("Select New Agent first.").into();
+        }
         let available = self.tasks.is_empty() && !self.browser_connecting && !self.page_loading;
         let entry = |label: &'static str, action| {
             button(label)

@@ -498,6 +498,16 @@ impl App {
     }
     fn chat(&self) -> Element<'_, Message> {
         let t = self.tokens();
+        if self.session == 0 {
+            let notice = if self.status.ends_with(" dihapus.") {
+                self.status.as_str()
+            } else {
+                ""
+            };
+            return container(text(notice).color(t.secondary))
+                .center(Length::Fill)
+                .into();
+        }
         let top = row![
             self.task_tabs(),
             (self.current_tab() == ToolTab::Chat && self.chat_scroll > 1.).then(
@@ -1370,7 +1380,7 @@ impl App {
                 .width(Length::Fill)
                 .padding(12)
                 .style(theme::outlined)
-                .on_press(message),
+                .on_press_maybe((self.session != 0).then_some(message)),
             );
         }
         container(

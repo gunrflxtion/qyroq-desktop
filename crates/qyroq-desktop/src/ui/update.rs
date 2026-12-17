@@ -98,19 +98,9 @@ impl App {
                     Ok(()) => {
                         self.agents.retain(|a| a.id != id);
                         if self.session == id {
-                            let next = match self.agents.first() {
-                                Some(agent) => agent.id,
-                                None => match self.store.create_session() {
-                                    Ok(new) => {
-                                        self.agents = self.store.sessions().unwrap_or_default();
-                                        new
-                                    }
-                                    Err(e) => {
-                                        self.status = e.to_string();
-                                        return Task::none();
-                                    }
-                                },
-                            };
+                            let next = self.agents.first().map_or(0, |agent| agent.id);
+                            self.bubble_menu = None;
+                            self.editor_menu = false;
                             self.switch_chat(next);
                             self.goal.clear();
                             if let Err(e) = self.load_chat() {
@@ -152,7 +142,9 @@ impl App {
                 self.bubble_menu = menu;
                 self.agent_menu = None;
             }
-            Message::SelectAgent(id) if !self.closing => {
+            Message::SelectAgent(id)
+                if !self.closing && self.agents.iter().any(|agent| agent.id == id) =>
+            {
                 self.show_workspace_panel(WorkspacePanel::Chat);
                 self.agent_menu = None;
                 self.bubble_menu = None;
@@ -1260,7 +1252,9 @@ impl App {
             editor: std::mem::replace(&mut self.editor, text_editor::Content::new()),
             attachments: std::mem::take(&mut self.attachments),
         };
-        self.drafts.insert(self.session, draft);
+        if self.session != 0 {
+            self.drafts.insert(self.session, draft);
+        }
         if self.session != id {
             self.clear_tabs();
         }
@@ -1291,7 +1285,8 @@ impl App {
     }
 
     fn send(&mut self, resume: Option<(PathBuf, String)>) -> Task<Message> {
-        if self.busy()
+        if self.session == 0
+            || self.busy()
             || self.closing
             || self.restoring_checkpoint
             || self.automation.pending()

@@ -501,14 +501,21 @@ struct PendingApproval {
 impl App {
     fn new(store: Store, database: PathBuf, started: Instant) -> qyroq_core::Result<Self> {
         store.recover()?;
-        let sessions = store.sessions()?;
+        let mut sessions = store.sessions()?;
         let last = store.setting("current_session", "")?.parse::<i64>().ok();
         let session = match last
             .filter(|id| sessions.iter().any(|s| s.id == *id))
             .or_else(|| sessions.first().map(|s| s.id))
         {
             Some(id) => id,
-            None => store.create_session()?,
+            // Keep an intentionally empty list across restarts. Only bootstrap
+            // the first installation. Zero is never inserted as a session.
+            None if last.is_some() => 0,
+            None => {
+                let first = store.create_session()?;
+                sessions = store.sessions()?;
+                first
+            }
         };
         let service = match store.setting("native:service", "")?.as_str() {
             "anthropic" => Service::Anthropic,
@@ -1232,15 +1239,25 @@ mod tests {
         let _ = app.update(Message::DeleteAgent(second));
         assert_eq!(app.store.sessions().unwrap().len(), 1);
         assert_eq!(app.session, first);
-        // Delete the last agent: a fresh one is created, never zero.
+        app.editor = text_editor::Content::with_text("unsent");
+        app.attachments.push(root.join("draft.txt"));
         let _ = app.update(Message::DeleteAgent(first));
-        let remaining = app.store.sessions().unwrap();
-        assert_eq!(remaining.len(), 1);
-        assert!(remaining[0].title.starts_with("Agent "));
-        assert_eq!(app.session, remaining[0].id);
-        assert!(app.session > third);
-        assert!(!app.drafts.contains_key(&first));
+        assert!(app.store.sessions().unwrap().is_empty());
+        assert_eq!(app.session, 0);
+        assert!(app.agents.is_empty() && app.bubbles.is_empty());
+        assert!(app.attachments.is_empty() && app.editor.text().is_empty());
+        assert!(app.drafts.is_empty());
         assert!(app.status.contains("dihapus"));
+        drop(app);
+
+        let store = Store::open(&database).unwrap();
+        let mut app = App::new(store, database.clone(), Instant::now()).unwrap();
+        assert_eq!(app.session, 0);
+        assert!(app.store.sessions().unwrap().is_empty());
+        let _ = app.update(Message::NewAgent);
+        assert_eq!(app.store.sessions().unwrap().len(), 1);
+        assert!(app.session > third);
+        assert!(app.editor.text().is_empty() && app.attachments.is_empty());
         assert!(app.store.messages(app.session).unwrap().is_empty());
         drop(app);
         std::fs::remove_dir_all(root).unwrap();

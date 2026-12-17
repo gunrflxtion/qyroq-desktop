@@ -2,6 +2,12 @@
 
 Both packages use the optimized release profile and locked dependencies. Check the downloads against [SHA256SUMS](../dist/SHA256SUMS). The Windows package remains an unsigned preview.
 
+## Linux 0.3.33-6 · BUG-01 correction
+
+Deleting the last agent leaves the list empty across restarts. Click **New Agent** to create another session. The packaged executable passed an X11 test with 23 synthetic messages and one run. After deletion and restart, all three tables were empty. A separate regression test verified draft and attachment cleanup.
+
+The executable SHA-256 is `1ac24682e7c1c7ae2675f3666dcd69493c40568a562ee524f0c7f44c1c83a9ae`. Formatting and Clippy passed. Workspace tests passed with 142 successes and three ignored. Offline audit reported ten warnings. The dependency license check failed. Windows is unchanged.
+
 ## Linux 0.3.33-5 · PC report follow-up
 
 The executable extracted from linux.zip matched the release binary. Its SHA-256 is `8025aa2238762985557b5610bb0231d55947b91bf4dfe631b5bd6907a4075b78`. The Windows download is unchanged. The Linux database moves to schema 5. A local upgrade from revision 4 retained synthetic chat history, passed the foreign key check and created a v4 backup. Close Qyroq and restore the matching backup before downgrading.
