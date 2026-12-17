@@ -538,6 +538,7 @@ impl App {
                         bubble
                             .editor
                             .selection()
+                            .filter(|_| bubble.selecting)
                             .unwrap_or_else(|| bubble.raw.clone()),
                     );
                 }

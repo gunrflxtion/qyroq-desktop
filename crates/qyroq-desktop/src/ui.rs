@@ -319,7 +319,7 @@ impl Bubble {
         let (reasoning, content) = split_reasoning(&message.content);
         Self {
             formatted: (message.role == "assistant").then(|| markdown::Content::parse(content)),
-            selecting: true,
+            selecting: message.role != "assistant",
             role: message.role,
             editor: text_editor::Content::with_text(content),
             raw: content.to_owned(),
@@ -1353,18 +1353,37 @@ mod tests {
     }
 
     #[test]
+    fn file_report_opens_formatted_and_preserves_windows_paths() {
+        let report = "**Downloads:**\n- window.zip\n- notes.txt\n\n**Pictures\\Screenshots:**\n- screenshot.png";
+        let bubble = Bubble::new(ChatMessage {
+            role: "assistant".into(),
+            content: report.into(),
+        });
+        assert!(!bubble.selecting);
+        let items = bubble.formatted.as_ref().unwrap().items();
+        assert!(matches!(items, [
+            markdown::Item::Paragraph(_),
+            markdown::Item::List { bullets: first, .. },
+            markdown::Item::Paragraph(_),
+            markdown::Item::List { bullets: second, .. },
+        ] if first.len() == 2 && second.len() == 1));
+        assert_eq!(bubble.editor.text(), report);
+    }
+
+    #[test]
     fn bubble_keeps_raw_text_for_copy() {
         let agent = Bubble::new(ChatMessage {
             role: "assistant".into(),
             content: "Hello **world**".into(),
         });
-        assert!(agent.selecting);
+        assert!(!agent.selecting);
         assert_eq!(agent.raw, "Hello **world**");
         assert_eq!(agent.editor.text(), "Hello **world**");
         let user = Bubble::new(ChatMessage {
             role: "user".into(),
             content: "hi there".into(),
         });
+        assert!(user.selecting);
         assert_eq!(user.raw, "hi there");
         assert_eq!(user.editor.text(), "hi there");
         let with_reasoning = Bubble::new(ChatMessage {
