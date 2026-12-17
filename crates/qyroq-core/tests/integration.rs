@@ -2169,6 +2169,68 @@ async fn adaptive_budget_extends_when_plan_has_unverified_steps() {
     // agent.plan + file.read + the agent.verify recorded when the plan
     // step was observed as complete.
     assert_eq!(store.action_count(run).unwrap(), 3);
+    // The milestone callback persists in chat, not only as a transient
+    // progress line.
+    let session = store.session_of_run(run).unwrap();
+    assert!(
+        store
+            .messages(session)
+            .unwrap()
+            .iter()
+            .any(|m| m.content.contains("Rencana:")),
+        "milestone note missing from chat"
+    );
+}
+
+#[tokio::test]
+async fn failed_done_reports_verified_actions_not_invented_reasons() {
+    // BUG-04: the model returned Done{success:false} claiming "tidak punya
+    // tool desktop" while desktop.open had completed minutes earlier. The
+    // failure must lead with the verified journal, not the model's note.
+    let f = Fixture::new();
+    let (store, run) = f.run();
+    fs::write(f.work.join("first"), "observed-a").unwrap();
+    let server = Mock::new(|body| {
+        let history = body["messages"].to_string();
+        let content = if history.contains("TOOL RESULT") {
+            json!({"kind":"done","success":false,"summary":"tidak punya tool desktop"}).to_string()
+        } else {
+            json!({"kind":"tool","name":"file.read","arguments":{"path":"first"}}).to_string()
+        };
+        json!({"message":{"content":content},"prompt_eval_count":42,"eval_count":1})
+    });
+    let (tx, _rx) = mpsc::channel();
+    let (_keep, watch) = tokio::sync::watch::channel(false);
+    let error = agent::run(
+        config(server.url.clone()),
+        vec![Message {
+            role: "user".into(),
+            content: "Read first and verify it".into(),
+        }],
+        Options {
+            workspace: f.work.clone(),
+            max_steps: 3,
+            desktop_browser: true,
+            conversational: true,
+            full_access: true,
+            max_tokens: 200000,
+            ..Default::default()
+        },
+        f.db.clone(),
+        run,
+        watch,
+        tx,
+    )
+    .await
+    .unwrap_err();
+    let error = error.to_string();
+    assert!(error.contains("Verified so far"), "{error}");
+    assert!(error.contains("Reading file"), "{error}");
+    assert!(error.contains("completed"), "{error}");
+    assert!(
+        error.contains("Model's note: tidak punya tool desktop"),
+        "{error}"
+    );
 }
 
 #[tokio::test]

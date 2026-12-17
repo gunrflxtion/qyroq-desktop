@@ -373,6 +373,27 @@ impl Store {
         Ok(())
     }
 
+    /// Record a visible callback in the chat for a running task (plan
+    /// milestone reached, budget extended). The message persists as an
+    /// assistant message so the user sees it in chat history, not only as
+    /// a transient progress line. Never changes the run state.
+    pub fn note_run(&self, run: i64, message: &str) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO messages(session_id,role,content) SELECT session_id,'assistant',? FROM runs WHERE id=?",
+            params![message, run],
+        )?;
+        Ok(())
+    }
+
+    /// Chat session (agent) that owns a run, whatever its state.
+    pub fn session_of_run(&self, run: i64) -> Result<i64> {
+        Ok(self
+            .0
+            .query_row("SELECT session_id FROM runs WHERE id=?", [run], |r| {
+                r.get(0)
+            })?)
+    }
+
     pub fn task_history(&self, session: i64) -> Result<Vec<Message>> {
         let mut history = self.messages(session)?;
         // Runs and displayed turns can differ after resumes. Never send earlier
@@ -501,6 +522,23 @@ mod tests {
         store.fail_run(run, false, "duplicate").unwrap();
         assert_eq!(store.messages(fresh).unwrap().len(), 2);
         assert!(store.task_history(fresh).unwrap().is_empty());
+    }
+
+    #[test]
+    fn run_notes_persist_as_chat_messages() {
+        // Own temp DB: the other store tests share one file per process and
+        // run in parallel, so this test must not write into it.
+        let path =
+            std::env::temp_dir().join(format!("qyroq-test-notes-{}/state.db", std::process::id()));
+        let store = Store::open(&path).unwrap();
+        let session = store.create_session().unwrap();
+        let run = store.begin_run(session, "noted").unwrap();
+        store.note_run(run, "Rencana: Next milestone test").unwrap();
+        assert_eq!(store.session_of_run(run).unwrap(), session);
+        let messages = store.messages(session).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].role, "assistant");
+        assert!(messages[1].content.contains("Rencana:"));
     }
 
     #[test]

@@ -1736,9 +1736,12 @@ async fn execute(
             if work_remains && interactive_desktop && extensions < 4 {
                 budget += 8;
                 extensions += 1;
-                let _ = events.send(Event::Progress(format!(
+                let note = format!(
                     "Masih ada pekerjaan yang belum terverifikasi, lanjut {budget} langkah."
-                )));
+                );
+                let _ = events.send(Event::Progress(note.clone()));
+                // Persist the extension in chat, like the milestone notes.
+                let _ = context.store.note_run(run, &note);
                 continue;
             }
             // Otherwise the original end-of-budget rule: stop here unless
@@ -2024,7 +2027,25 @@ async fn execute(
                     continue;
                 }
                 if !success {
-                    return Err(format!("The agent did not complete the task: {summary}").into());
+                    // Never let the model's own summary stand alone as the
+                    // failure reason: it invents causes (BUG-04: "tidak
+                    // punya tool desktop", "x.com butuh login" while both
+                    // were false). Lead with the verified journal, then
+                    // quote the model's note as its own words.
+                    let mut detail = recent.iter().cloned().collect::<Vec<_>>().join("\n");
+                    if let Some(next) = plan.next() {
+                        if !detail.is_empty() {
+                            detail.push('\n');
+                        }
+                        detail.push_str(&format!("Unverified step: {next}."));
+                    }
+                    if detail.is_empty() {
+                        detail = "No tool action ran.".to_owned();
+                    }
+                    return Err(format!(
+                        "The agent did not complete the task.\nVerified so far:\n{detail}\nModel's note: {summary}"
+                    )
+                    .into());
                 }
                 return Ok(Reply {
                     content: summary,
@@ -2434,6 +2455,9 @@ async fn execute(
                     )?;
                     context.store.action_state(id, "completed", &progress)?;
                     let _ = events.send(Event::Progress(format!("Rencana: {progress}")));
+                    // The milestone callback must also persist in chat: the
+                    // progress line alone is transient and disappears.
+                    let _ = context.store.note_run(run, &format!("Rencana: {progress}"));
 
                     messages.push(Message {
                         role: "user".into(),
