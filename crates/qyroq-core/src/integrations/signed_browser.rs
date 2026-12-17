@@ -195,8 +195,7 @@ impl Browser {
                 if !marker.is_file() {
                     let mut import_result: Result<usize> = Ok(0);
                     if let Ok(firefox) = super::firefox_profile_dir()
-                        && let Ok(cookies) =
-                            super::read_firefox_cookies(&firefox, &[])
+                        && let Ok(cookies) = super::read_firefox_cookies(&firefox, &[])
                         && !cookies.is_empty()
                     {
                         import_result = browser.import_cookies(&cookies).await;

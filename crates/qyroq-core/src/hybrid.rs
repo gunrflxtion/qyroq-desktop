@@ -877,14 +877,20 @@ mod tests {
     #[test]
     fn classifier_matches_router_table() {
         assert_eq!(classify("baca file main.rs", 0, 0), TaskLevel::Low);
-        assert_eq!(classify("edit two lines in the config", 0, 0), TaskLevel::Low);
+        assert_eq!(
+            classify("edit two lines in the config", 0, 0),
+            TaskLevel::Low
+        );
         assert_eq!(classify("build this project", 0, 0), TaskLevel::Medium);
         assert_eq!(classify("test one file", 0, 0), TaskLevel::Medium);
         assert_eq!(
             classify("analyze the files in this module", 0, 0),
             TaskLevel::Medium
         );
-        assert_eq!(classify("audit the entire repository", 0, 0), TaskLevel::High);
+        assert_eq!(
+            classify("audit the entire repository", 0, 0),
+            TaskLevel::High
+        );
         assert_eq!(classify("run cargo test", 0, 0), TaskLevel::High);
         assert_eq!(classify("any task", 4, 0), TaskLevel::High);
         assert_eq!(classify("check", 1, 0), TaskLevel::Medium);

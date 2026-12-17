@@ -678,9 +678,7 @@ impl Browser {
                     set += 1;
                 }
                 BrowserProtocol::Firefox { context } => {
-                    let context = context
-                        .as_deref()
-                        .ok_or("Firefox tab is unavailable")?;
+                    let context = context.as_deref().ok_or("Firefox tab is unavailable")?;
                     let mut value = json!({
                         "name": cookie.name,
                         "value": {"type": "string", "value": cookie.value},

@@ -184,7 +184,7 @@ the compositor. Qyroq requests blur through winit on Wayland and macOS, the KDE
 blur property on X11, and Mica or Acrylic on Windows. Linux is the tested
 target. The macOS and Windows hooks have yet to be validated.
 
-Build with Rust 1.92 or later, Vulkan or OpenGL drivers, and SQLite 3.45 or
+The repository pins Rust 1.100.1 through rustup. Build with this toolchain, Vulkan or OpenGL drivers, and SQLite 3.45 or
 later. The Debian package targets Ubuntu 24.04 and Mint 22 amd64 with glibc 2.39
 or later. A local SDK can supply SQLite development files.
 

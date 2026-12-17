@@ -89,7 +89,7 @@ The native PE32+ GUI launched under Wine 10. Eight automated Windows tests passe
 
 ## 8. Build from source
 
-Use the windows-native branch. Install stable Rust 1.92 or later, the x64 MSVC toolchain, Visual Studio C++ Build Tools, Windows SDK and CMake. The published executable was cross-compiled with the GNU Windows target. The following native MSVC build path still needs verification on Windows.
+Use the windows-native branch. Install Rust 1.100.1 through rustup, the x64 MSVC toolchain, Visual Studio C++ Build Tools, Windows SDK and CMake. The published executable was cross-compiled with the GNU Windows target. The following native MSVC build path still needs verification on Windows.
 
 ```powershell
 git clone --branch windows-native https://github.com/gunrflxtion/qyroq-desktop.git

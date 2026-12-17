@@ -1,9 +1,9 @@
 //! Live wire test: Red Team Mode must actually reach the provider request.
 //! Spins up a tiny local HTTP server, captures the request body Qyroq sends,
 //! and asserts the red-team system suffix, prefill, and logit bias are in it.
+use qyroq_core::Message;
 use qyroq_core::provider::{Config, Provider};
 use qyroq_core::red_team::RedTeam;
-use qyroq_core::Message;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
@@ -104,6 +104,12 @@ async fn red_team_off_sends_a_clean_request() {
     .expect("provider call succeeds against the mock server");
     assert_eq!(reply.content, "ok");
     let body = captured.lock().unwrap().clone().expect("request captured");
-    assert!(!body.contains("Red Team Mode"), "clean request leaked red team: {body}");
-    assert!(!body.contains("logit_bias"), "clean request leaked logit bias: {body}");
+    assert!(
+        !body.contains("Red Team Mode"),
+        "clean request leaked red team: {body}"
+    );
+    assert!(
+        !body.contains("logit_bias"),
+        "clean request leaked logit bias: {body}"
+    );
 }
