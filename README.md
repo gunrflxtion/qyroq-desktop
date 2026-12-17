@@ -1,4 +1,12 @@
-# Qyroq Desktop 0.3.20
+# Qyroq Desktop
+
+## Windows 10 and 11 x64 · Native preview
+
+[Download qyroq.zip](dist/windows/qyroq.zip) · [Full English guide](docs/WINDOWS.md) · [SHA-256](dist/windows/qyroq.zip.sha256) · [Windows source](https://github.com/gunrflxtion/qyroq-desktop/tree/windows-native)
+
+Select **Download raw file**, extract the ZIP and open **qyroq.exe**. This unsigned preview was tested under Wine 10. Testing on actual Windows 10 and 11 machines is still pending.
+
+## Linux edition
 
 Qyroq is a native AI agent desktop application for Linux amd64. Its interface
 uses Rust, Iced, wgpu, cosmic-text shaping, Taffy layout, and SVG icons.
