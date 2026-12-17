@@ -2,6 +2,12 @@
 
 Both packages use the optimized release profile and locked dependencies. Check the downloads against [SHA256SUMS](../dist/SHA256SUMS). The Windows package remains an unsigned preview.
 
+## Linux 0.3.33-10 · Coordinated tasks
+
+The Linux GUI test ran the executable extracted from linux.zip with a simulated model. It exercised a single startup approval, workspace file creation, a sandboxed terminal check, verification and cancellation. The workspace suite passed 151 tests with no failures and three ignored. Formatting and Clippy passed. Offline audit returned ten warnings. The dependency license check failed. No live provider was tested. Windows is unchanged.
+
+Executable SHA-256 `018ae7d08bd923dbc573f30d1ab45be771726e1449d0185a46a8deb0d3e6591e`.
+
 ## Linux 0.3.33-8 · English interface
 
 The extracted Linux executable passed an X11 test with a session named Agent 10 and 23 synthetic messages. Deletion left the center blank. The list stayed empty after restart. New Agent created Agent 1. The executable contains no Indonesian deletion notice. Browser notices, task status and error messages now use English. Existing chat history and input language support are unchanged.

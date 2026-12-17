@@ -5,7 +5,7 @@
 [linux.zip](dist/linux.zip) · [window.zip](dist/window.zip) · [SHA-256](dist/SHA256SUMS) ·
 [Build and test report](docs/BUILD-1.100.1.md)
 
-Select **Download raw file**. For Debian or Ubuntu x64, extract linux.zip and install the included .deb package. Close Qyroq before upgrading to 0.3.33-8, then launch it again.
+Select **Download raw file**. For Debian or Ubuntu x64, extract linux.zip and install the included .deb package. Close Qyroq before upgrading to 0.3.33-10, then launch it again.
 
 Assistant replies open with formatted headings, bold text, lists and code, including in saved conversations. Choose **Select text** to select exact Markdown, then **Preview** to return. The copy icon copies the full reply in preview mode.
 
@@ -83,7 +83,9 @@ can submit an approved draft through an accessible Send button or Enter on
 the verified focused input. Apps that hide their interface from AT-SPI need
 accessibility support enabled before their controls can be used.
 
-Review the target and arguments before approving. **Allow for This Task** covers subsequent actions during the same task, including actions in other applications. Use it only when the entire task is trusted. Denying an action stops the task.
+On Linux, coordinated tasks use a single model for planning, specialized work, recovery and verification. The coordinator schedules steps within time, token and cost budgets. There is no fixed 32-step cutoff for these tasks.
+
+Review the task, workspace and permitted action classes before selecting **Allow for This Task**. Declining stops the task before the model runs. Chat-only requests and shared tabs skip this dialog. Routine actions are covered for the run. Each listed consequential class is limited to three actions. Actions beyond these grants are blocked without further prompts. Missing evidence results in an unverified outcome.
 
 ## Workspace
 
@@ -97,9 +99,7 @@ The controls shrink together on narrow windows. The model menu opens upward and
 combines saved provider profiles with Low, High, and Max reasoning effort.
 Choosing a model also selects its provider and endpoint.
 
-**Full Access** runs tools as the user and requests approval on important
-actions. **Ask Before Edit** also requests approval on changes, terminal
-commands, and browser actions. **Read Only** permits file
+For coordinated tasks, **Full Access** and **Ask Before Edit** use the initial task grant. Local agent commands require Bubblewrap. **Read Only** permits file
 reads and Git status, diff, or log. The executor enforces the selected mode.
 Full Access is the default. **Stop** cancels the managed task or process.
 
