@@ -35,7 +35,6 @@ async fn live_subq() -> qyroq_core::Result<()> {
             team: mode == "team",
             access_mode: AccessMode::ReadOnly,
             allow_reads: true,
-            max_steps: 5,
             max_tokens: 50000,
             budget_microusd: 500000,
             input_price_per_million: 5000000,

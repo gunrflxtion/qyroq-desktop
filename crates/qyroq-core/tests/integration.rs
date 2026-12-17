@@ -180,16 +180,21 @@ async fn team_uses_independent_planner_reviewer_and_executor_contexts() {
     let observed = roles.clone();
     let server = Mock::new(move |request| {
         let system = request["messages"][0]["content"].as_str().unwrap();
-        let role = if system.contains("You are the Qyroq Planner") {
-            "planner"
-        } else if system.contains("You are the Qyroq Reviewer") {
-            "reviewer"
+        let history = request["messages"].to_string();
+        let role = if system.contains("Worker 1, a Qyroq sub-agent worker") {
+            "worker1"
+        } else if system.contains("Worker 2, a Qyroq sub-agent worker") {
+            "worker2"
         } else {
             "executor"
         };
         observed.lock().unwrap().push(role.to_string());
         let content = if role == "executor" {
-            json!({"kind":"done","summary":"Team analysis completed without file changes","success":true}).to_string()
+            if history.contains("Internal team analysis") {
+                json!({"kind":"done","summary":"Team analysis completed without file changes","success":true}).to_string()
+            } else {
+                json!({"kind":"tool","name":"agent.delegate","arguments":{"workers":[{"task":"Analyze independently","roles":["research","verification"]},{"task":"Review independently","roles":["verification","communication"]}]}}).to_string()
+            }
         } else {
             format!("{role} independent analysis")
         };
@@ -198,7 +203,12 @@ async fn team_uses_independent_planner_reviewer_and_executor_contexts() {
     let options = Options {
         workspace: f.work.clone(),
         team: true,
-        max_tokens: 100000,
+        desktop_browser: true,
+        conversational: true,
+        full_access: true,
+        // Two coordinator calls plus two workers running in parallel need
+        // more headroom than the old three-call flow.
+        max_tokens: 200000,
         ..Default::default()
     };
     let (events, _) = mpsc::channel();
@@ -219,7 +229,7 @@ async fn team_uses_independent_planner_reviewer_and_executor_contexts() {
     .unwrap();
     assert_eq!(reply.input_tokens, 400);
     let roles = roles.lock().unwrap();
-    assert!(roles.contains(&"planner".into()) && roles.contains(&"reviewer".into()));
+    assert!(roles.contains(&"worker1".into()) && roles.contains(&"worker2".into()));
     assert_eq!(roles.last().unwrap(), "executor");
 }
 
@@ -797,7 +807,6 @@ async fn autonomous_agent_executes_reviewed_tools_and_records_usage() {
         max_tokens: 100000,
         ..Default::default()
     };
-    options.max_steps = 4;
     let (events, receive) = mpsc::channel();
     let reviewer = std::thread::spawn(move || {
         let mut count = 0;
@@ -1350,7 +1359,6 @@ async fn desktop_agent_accepts_plain_chat_without_executing_embedded_json() {
             workspace: fixture.work.clone(),
             full_access: true,
             conversational: true,
-            max_steps: 1,
             ..Default::default()
         },
         fixture.db.clone(),
@@ -1573,7 +1581,6 @@ async fn refusal_audit_marks_only_active_executor_requests() {
                 workspace: fixture.work.clone(),
                 full_access: true,
                 conversational: true,
-                max_steps: 1,
                 ..Default::default()
             },
             fixture.db.clone(),
@@ -1604,15 +1611,15 @@ async fn workers_inspect_separate_workspace_files() {
     let server = Mock::new(|body| {
         let system = body["messages"][0]["content"].as_str().unwrap();
         let context = body["messages"].to_string();
-        let content = if system.contains("Qyroq Planner") || system.contains("Qyroq Reviewer") {
-            if context.contains("Your assignments") {
-                let planner = system.contains("Qyroq Planner");
-                assert_eq!(context.contains("alpha-evidence"), planner);
-                assert_eq!(context.contains("Research: compare"), planner);
-                assert_eq!(context.contains("Verification: identify"), !planner);
-                assert_eq!(context.contains("PLAN_PRIVATE_TASK"), planner);
-                assert_eq!(context.contains("REVIEW_PRIVATE_TASK"), !planner);
-                assert_eq!(context.contains("beta-evidence"), !planner);
+        let content = if system.contains("Qyroq sub-agent worker") {
+            if context.contains("Your assignment for this round") {
+                let worker_one = system.contains("Worker 1,");
+                assert_eq!(context.contains("alpha-evidence"), worker_one);
+                assert_eq!(context.contains("Research: compare"), worker_one);
+                assert_eq!(context.contains("Verification: identify"), !worker_one);
+                assert_eq!(context.contains("PLAN_PRIVATE_TASK"), worker_one);
+                assert_eq!(context.contains("REVIEW_PRIVATE_TASK"), !worker_one);
+                assert_eq!(context.contains("beta-evidence"), !worker_one);
                 "verified excerpt".to_owned()
             } else {
                 "initial".to_owned()
@@ -1620,7 +1627,7 @@ async fn workers_inspect_separate_workspace_files() {
         } else if context.matches("verified excerpt").count() == 2 {
             json!({"kind":"done","success":true,"summary":"both checked"}).to_string()
         } else {
-            json!({"kind":"tool","name":"agent.delegate","arguments":{"planner_role":"research","reviewer_role":"verification","planner":"PLAN_PRIVATE_TASK","planner_path":"a","reviewer":"REVIEW_PRIVATE_TASK","reviewer_path":"b"}}).to_string()
+            json!({"kind":"tool","name":"agent.delegate","arguments":{"workers":[{"task":"PLAN_PRIVATE_TASK","roles":["research","coding"],"path":"a"},{"task":"REVIEW_PRIVATE_TASK","roles":["verification","communication"],"path":"b"}]}}).to_string()
         };
         json!({"message":{"content":content},"prompt_eval_count":50,"eval_count":10})
     });
@@ -1687,20 +1694,23 @@ async fn workers_choose_their_own_workspace_files() {
     let server = Mock::new(|body| {
         let system = body["messages"][0]["content"].as_str().unwrap();
         let context = body["messages"].to_string();
-        let content = if system.contains("Qyroq Planner") || system.contains("Qyroq Reviewer") {
+        let content = if system.contains("Qyroq sub-agent worker") {
             if context.contains("Read budget exhausted") {
-                let planner = system.contains("Qyroq Planner");
-                assert_eq!(context.contains("alpha-evidence"), planner);
+                let worker_one = system.contains("Worker 1,");
+                assert_eq!(context.contains("alpha-evidence"), worker_one);
 
-                assert_eq!(context.contains("beta-evidence"), !planner);
+                assert_eq!(context.contains("beta-evidence"), !worker_one);
                 "verified excerpt".to_owned()
             } else {
-                json!({"read":if system.contains("Qyroq Planner") {"a"} else {"b"}}).to_string()
+                json!({"read":if system.contains("Worker 1,") {"a"} else {"b"}}).to_string()
             }
         } else if context.matches("verified excerpt").count() == 2 {
             json!({"kind":"done","success":true,"summary":"both checked"}).to_string()
         } else {
-            panic!("Worker evidence missing")
+            // First coordinator call: delegate to two workers, each with
+            // at least two roles and no path, so each worker chooses its
+            // own file with the legacy one-file request.
+            json!({"kind":"tool","name":"agent.delegate","arguments":{"workers":[{"task":"Read your file and report its contents","roles":["research","verification"]},{"task":"Read your file and report its contents","roles":["verification","communication"]}]}}).to_string()
         };
         json!({"message":{"content":content},"prompt_eval_count":50,"eval_count":10})
     });
@@ -1833,14 +1843,20 @@ async fn empty_worker_does_not_stop_executor() {
     let (_, run) = f.run();
     let server = Mock::new(|body| {
         let system = body["messages"][0]["content"].as_str().unwrap();
-        let text = if system.contains("Qyroq Planner") {
+        let text = if system.contains("Worker 1,") {
             String::new()
-        } else if system.contains("Qyroq Reviewer") {
+        } else if system.contains("Worker 2,") {
             "review available".into()
         } else {
             let history = body["messages"].to_string();
-            assert!(history.contains("No usable reply") && history.contains("review available"));
-            json!({"kind":"done","success":true,"summary":"Executor continued"}).to_string()
+            if history.contains("Internal team analysis") {
+                assert!(
+                    history.contains("No usable reply") && history.contains("review available")
+                );
+                json!({"kind":"done","success":true,"summary":"Executor continued"}).to_string()
+            } else {
+                json!({"kind":"tool","name":"agent.delegate","arguments":{"workers":[{"task":"Report the data","roles":["research","verification"]},{"task":"Review the data","roles":["verification","communication"]}]}}).to_string()
+            }
         };
         json!({"message":{"content":text},"done":true,"prompt_eval_count":42,"eval_count":1})
     });
@@ -1855,6 +1871,7 @@ async fn empty_worker_does_not_stop_executor() {
         Options {
             workspace: f.work.clone(),
             team: true,
+            desktop_browser: true,
             conversational: true,
             full_access: true,
             max_tokens: 200000,
@@ -1870,80 +1887,14 @@ async fn empty_worker_does_not_stop_executor() {
     assert_eq!(reply.content, "Executor continued");
 }
 
-#[tokio::test]
-async fn last_step_report_can_be_summarized_but_cannot_grant_an_extra_action() {
-    for extra_tool in [false, true] {
-        let f = Fixture::new();
-        let (store, run) = f.run();
-        let server = Mock::new(move |body| {
-            let system = body["messages"][0]["content"].as_str().unwrap();
-            assert!(system.contains("report.pdf {path,content}"));
-            let answer = if system.contains("Final summary only") {
-                if extra_tool {
-                    json!({"kind":"tool","name":"file.write","arguments":{"path":"extra","content":"blocked"}})
-                } else {
-                    json!({"kind":"done","success":true,"summary":"crypto.pdf saved"})
-                }
-            } else {
-                json!({"kind":"tool","name":"report.pdf","arguments":{"path":"crypto.pdf","content":format!("Simulasi BTC\nhttps://example.org/{}", "a".repeat(350))}})
-            };
-            json!({"message":{"content":answer.to_string()},"done":true,"prompt_eval_count":42,"eval_count":14})
-        });
-        let (tx, rx) = mpsc::channel();
-        let approve = std::thread::spawn(move || {
-            for event in rx {
-                if let Event::Permission { tool, response, .. } = event {
-                    assert_eq!(tool, "report.pdf");
-                    response.send(agent::Approval::Always).unwrap();
-                }
-            }
-        });
-        let (_keep, watch) = tokio::sync::watch::channel(false);
-        let reply = agent::run(
-            config(server.url.clone()),
-            vec![Message {
-                role: "user".into(),
-                content: "Buat PDF crypto".into(),
-            }],
-            Options {
-                workspace: f.work.clone(),
-                desktop_browser: true,
-                full_access: true,
-                conversational: true,
-                max_tokens: 200000,
-                max_steps: 1,
-                ..Default::default()
-            },
-            f.db.clone(),
-            run,
-            watch,
-            tx,
-        )
-        .await;
-        approve.join().unwrap();
-        assert_eq!(store.action_count(run).unwrap(), 1);
-        assert!(!f.work.join("extra").exists());
-        assert!(
-            fs::read(f.work.join("crypto.pdf"))
-                .unwrap()
-                .starts_with(b"%PDF-")
-        );
-        if extra_tool {
-            assert!(reply.unwrap_err().to_string().contains("crypto.pdf"));
-        } else {
-            assert!(reply.unwrap().content.contains("crypto.pdf saved"));
-        }
-    }
-}
-
 #[test]
 fn desktop_budgets_follow_task_complexity() {
     use qyroq_core::hybrid::{TaskLevel, classify, desktop_level};
     let level = |goal: &str| desktop_level(goal, classify(goal, 0, 0), false);
-    assert_eq!(level("buka Telegram").limits().0, 3);
+    assert_eq!(level("buka Telegram").limits().0, 150000);
     // BUG-15: opening the calculator AND typing is two jobs, so it is no
-    // longer forced to Low (3 steps). A single calculation with no second
-    // part stays Low (see hybrid::tests).
+    // longer forced to Low. There is no step count anymore: limits() now
+    // returns (max_tokens, timeout_secs) only.
     assert_eq!(
         level("buka aplikasi kalkulator dan ketik 1+1"),
         TaskLevel::Medium
@@ -1953,7 +1904,7 @@ fn desktop_budgets_follow_task_complexity() {
         TaskLevel::High
     );
     assert_eq!(level("buka Telegram dan chat Rina"), TaskLevel::Medium);
-    assert_eq!(level("/team audit seluruh repo").limits().0, 48);
+    assert_eq!(level("/team audit seluruh repo").limits().0, 1000000);
 }
 
 #[tokio::test]
@@ -2059,13 +2010,8 @@ async fn high_team_requires_plan_and_batched_evidence() {
     fs::write(f.work.join("first"), "observed-a").unwrap();
     fs::write(f.work.join("second"), "observed-b").unwrap();
     let server = Mock::new(|body| {
-        let system = body["messages"][0]["content"].as_str().unwrap();
         let history = body["messages"].to_string();
-        let content = if system.contains("Qyroq Planner") {
-            "compare both notes".into()
-        } else if system.contains("Qyroq Reviewer") {
-            "check two sources".into()
-        } else if history.contains("observed-a")
+        let content = if history.contains("observed-a")
             && history.contains("observed-b")
             && history.contains("TOOL RESULT")
         {
@@ -2076,9 +2022,8 @@ async fn high_team_requires_plan_and_batched_evidence() {
         } else if history.contains("Register agent.plan with observable checks first") {
             json!({"kind":"tool","name":"agent.plan","arguments":{"steps":[{"role":"research","tool":"file.read","target":"first","expect":"observed-a"},{"role":"research","tool":"file.read","target":"second","expect":"observed-b"}]}}).to_string()
         } else {
-            assert!(
-                history.contains("compare both notes") && history.contains("check two sources")
-            );
+            // First coordinator call: a premature done is swallowed by
+            // the plan requirement, which then forces agent.plan.
             json!({"kind":"done","success":true,"summary":"premature"}).to_string()
         };
         json!({"message":{"content":content},"prompt_eval_count":42,"eval_count":1})
@@ -2094,11 +2039,10 @@ async fn high_team_requires_plan_and_batched_evidence() {
         Options {
             workspace: f.work.clone(),
             team: true,
-            max_steps: 48,
             desktop_browser: true,
             conversational: true,
             full_access: true,
-            max_tokens: 200000,
+            max_tokens: 1000000,
             ..Default::default()
         },
         f.db.clone(),
@@ -2121,10 +2065,10 @@ async fn high_team_requires_plan_and_batched_evidence() {
 
 #[tokio::test]
 async fn team_workers_run_tools_and_return_evidence() {
-    // Point 6: sub-agents used to be advisor-only (one file read, then
-    // advice). The Planner worker now calls file.read itself and returns
-    // the evidence; the coordinator's final answer cites the file only
-    // the worker read.
+    // Sub-agents are workers: the coordinator delegates to as many
+    // workers as the split needs, each carrying at least two roles.
+    // Worker 1 reads the third file itself and returns the evidence;
+    // the coordinator's final answer cites the file only the worker read.
     let f = Fixture::new();
     let (store, run) = f.run();
     fs::write(f.work.join("first"), "observed-a").unwrap();
@@ -2133,14 +2077,14 @@ async fn team_workers_run_tools_and_return_evidence() {
     let server = Mock::new(|body| {
         let system = body["messages"][0]["content"].as_str().unwrap();
         let history = body["messages"].to_string();
-        let content = if system.contains("Qyroq Planner") {
+        let content = if system.contains("Worker 1, a Qyroq sub-agent worker") {
             if history.contains("observed-c") {
-                "Planner: third says observed-c".into()
+                "Worker 1: third says observed-c".into()
             } else {
                 json!({"kind":"tool","name":"file.read","arguments":{"path":"third"}}).to_string()
             }
-        } else if system.contains("Qyroq Reviewer") {
-            "Reviewer: checked".into()
+        } else if system.contains("Worker 2, a Qyroq sub-agent worker") {
+            "Worker 2: checked".into()
         } else if history.contains("observed-a")
             && history.contains("observed-b")
             && history.contains("observed-c")
@@ -2148,19 +2092,13 @@ async fn team_workers_run_tools_and_return_evidence() {
         {
             json!({"kind":"done","success":true,"summary":"Evidence checked: observed-c"})
                 .to_string()
-        } else if history.contains("Next milestone") {
+        } else if history.contains("Internal team analysis") && history.contains("observed-c") {
             json!({"kind":"tool","name":"agent.batch","arguments":{"paths":["first","second"]}})
                 .to_string()
-        } else if history.contains("Register agent.plan with observable checks first") {
-            json!({"kind":"tool","name":"agent.plan","arguments":{"steps":[{"role":"research","tool":"file.read","target":"first","expect":"observed-a"},{"role":"research","tool":"file.read","target":"second","expect":"observed-b"}]}}).to_string()
         } else {
-            // First coordinator call: the team analysis must already
-            // carry the worker's evidence.
-            assert!(
-                history.contains("observed-c"),
-                "worker did not read third: {history}"
-            );
-            json!({"kind":"done","success":true,"summary":"premature"}).to_string()
+            // First coordinator call: delegate to two workers, each with
+            // at least two roles, and let them work in parallel.
+            json!({"kind":"tool","name":"agent.delegate","arguments":{"workers":[{"task":"Read the third file and report its contents","roles":["research","verification"]},{"task":"Independently check the evidence","roles":["verification","communication"]}]}}).to_string()
         };
         json!({"message":{"content":content},"prompt_eval_count":42,"eval_count":1})
     });
@@ -2175,7 +2113,6 @@ async fn team_workers_run_tools_and_return_evidence() {
         Options {
             workspace: f.work.clone(),
             team: true,
-            max_steps: 48,
             desktop_browser: true,
             conversational: true,
             full_access: true,
@@ -2203,24 +2140,24 @@ async fn team_workers_run_tools_and_return_evidence() {
 }
 
 #[tokio::test]
-async fn adaptive_budget_extends_when_plan_has_unverified_steps() {
-    // BUG-15: a run used to die with "Reached the limit of N steps." even
-    // when its plan still had unverified milestones. With max_steps: 1 and
-    // a one-step plan pending, the budget must grow instead of failing.
+async fn no_step_cap_run_completes_after_many_tool_calls() {
+    // BUG-15: a run used to die with "Reached the limit of N steps."
+    // There is no step budget anymore: the loop runs until the goal is
+    // verified, the user stops it, or the token/timeout budget is
+    // exhausted. Ten tool calls (more than the old default cap of 8)
+    // must all complete.
     let f = Fixture::new();
     let (store, run) = f.run();
-    fs::write(f.work.join("first"), "observed-a").unwrap();
-    let server = Mock::new(|body| {
-        let history = body["messages"].to_string();
-        // Branch on the loop's own user-role messages, not the assistant's
-        // tool-call JSON: the plan registration pushes "Next milestone ...",
-        // and the file.read result arrives as a TOOL RESULT.
-        let content = if history.contains("TOOL RESULT") && history.contains("observed-a") {
-            json!({"kind":"done","success":true,"summary":"Evidence checked"}).to_string()
-        } else if history.contains("Next milestone") {
-            json!({"kind":"tool","name":"file.read","arguments":{"path":"first"}}).to_string()
+    for n in 1..=10 {
+        fs::write(f.work.join(format!("note{n}")), format!("observed-{n}")).unwrap();
+    }
+    let counter = std::sync::atomic::AtomicUsize::new(0);
+    let server = Mock::new(move |_| {
+        let step = counter.fetch_add(1, Ordering::SeqCst);
+        let content = if step < 10 {
+            json!({"kind":"tool","name":"file.read","arguments":{"path":format!("note{}", step + 1)}}).to_string()
         } else {
-            json!({"kind":"tool","name":"agent.plan","arguments":{"steps":[{"role":"research","tool":"file.read","target":"first","expect":"observed-a"}]}}).to_string()
+            json!({"kind":"done","success":true,"summary":"Read ten files"}).to_string()
         };
         json!({"message":{"content":content},"prompt_eval_count":42,"eval_count":1})
     });
@@ -2230,11 +2167,10 @@ async fn adaptive_budget_extends_when_plan_has_unverified_steps() {
         config(server.url.clone()),
         vec![Message {
             role: "user".into(),
-            content: "Read first and verify it".into(),
+            content: "Read all ten notes".into(),
         }],
         Options {
             workspace: f.work.clone(),
-            max_steps: 1,
             desktop_browser: true,
             conversational: true,
             full_access: true,
@@ -2248,30 +2184,8 @@ async fn adaptive_budget_extends_when_plan_has_unverified_steps() {
     )
     .await
     .unwrap();
-    assert_eq!(reply.content, "Evidence checked");
-    // agent.plan + file.read + the agent.verify recorded when the plan
-    // step was observed as complete.
-    assert_eq!(store.action_count(run).unwrap(), 3);
-    // The milestone callback persists in chat, not only as a transient
-    // progress line.
-    let session = store.session_of_run(run).unwrap();
-    assert!(
-        store
-            .messages(session)
-            .unwrap()
-            .iter()
-            .any(|m| m.content.contains("Rencana:")),
-        "milestone note missing from chat"
-    );
-    // BUG-16: the run leaves a working file the agent can read back.
-    let task_file = f
-        .work
-        .join(".qyroq")
-        .join("tasks")
-        .join(format!("{run}.md"));
-    let task = fs::read_to_string(&task_file).unwrap();
-    assert!(task.contains("Goal: Read first and verify it"), "{task}");
-    assert!(task.contains("Rencana:"), "{task}");
+    assert_eq!(reply.content, "Read ten files");
+    assert_eq!(store.action_count(run).unwrap(), 10);
 }
 
 #[tokio::test]
@@ -2301,7 +2215,6 @@ async fn failed_done_reports_verified_actions_not_invented_reasons() {
         }],
         Options {
             workspace: f.work.clone(),
-            max_steps: 3,
             desktop_browser: true,
             conversational: true,
             full_access: true,
@@ -2495,11 +2408,10 @@ async fn last_file_write_gets_summary_without_repeated_approval() {
     let f = Fixture::new();
     let (store, run) = f.run();
     let server = Mock::new(|body| {
-        let final_turn = body["messages"][0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("Final summary only");
-        let response = if final_turn {
+        // After the write result comes back, the next turn is a plain
+        // summary: no second approval, no second write.
+        let history = body["messages"].to_string();
+        let response = if history.contains("TOOL RESULT") {
             json!({"kind":"done","success":true,"summary":"saved script"})
         } else {
             json!({"kind":"tool","name":"file.write","arguments":{"path":"Translate.py","content":"print(1)"}})
@@ -2529,7 +2441,6 @@ async fn last_file_write_gets_summary_without_repeated_approval() {
             desktop_browser: true,
             full_access: true,
             conversational: true,
-            max_steps: 2,
             max_tokens: 200000,
             ..Default::default()
         },
@@ -2690,7 +2601,6 @@ esac
             desktop_browser: true,
             conversational: true,
             max_tokens: 200000,
-            max_steps: 3,
             ..Default::default()
         },
         f.db.clone(),

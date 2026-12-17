@@ -1342,7 +1342,7 @@ impl App {
         } else {
             qyroq_core::hybrid::desktop_level(&prompt, level, resume.is_some())
         };
-        let (max_steps, max_tokens, timeout_secs) = reasoning_level.limits();
+        let (max_tokens, timeout_secs) = reasoning_level.limits();
         let workspace = resume.as_ref().map_or(&self.workspace, |(path, _)| path);
         let workspace = match workspace.canonicalize() {
             Ok(path) if path.is_dir() && path.parent().is_some() => path,
@@ -1516,7 +1516,6 @@ impl App {
             documents,
             mcp: self.mcp.active_argv(),
             lsp: self.lsp.active_argv(),
-            max_steps,
             max_tokens,
             timeout_secs,
             budget_microusd: prices[0],

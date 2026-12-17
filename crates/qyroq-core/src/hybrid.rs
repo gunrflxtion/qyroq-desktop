@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, time::Duration};
 
 /// Desktop reasoning budget is independent of the cloud destination.
+/// There is no step budget: a run continues until the goal is verified,
+/// the user stops it, or the token/timeout budget is exhausted. Steps
+/// are relative to how the agent divides the work among its sub-agents,
+/// so no fixed step count can be right. Only tokens and time bound a run.
 pub fn desktop_level(prompt: &str, workload: TaskLevel, resuming: bool) -> TaskLevel {
     let lower = prompt.to_lowercase();
     let words: Vec<_> = lower.split_whitespace().collect();
@@ -85,11 +89,13 @@ pub fn desktop_level(prompt: &str, workload: TaskLevel, resuming: bool) -> TaskL
     }
 }
 impl TaskLevel {
-    pub fn limits(self) -> (u32, u64, u64) {
+    /// (max_tokens, timeout_secs). No step count: steps are relative to
+    /// how the agent divides the work, so they are not budgeted here.
+    pub fn limits(self) -> (u64, u64) {
         match self {
-            Self::Low => (3, 150000, 300),
-            Self::Medium => (32, 750000, 1800),
-            Self::High => (48, 1000000, 3600),
+            Self::Low => (150000, 300),
+            Self::Medium => (750000, 1800),
+            Self::High => (1000000, 3600),
         }
     }
 }
