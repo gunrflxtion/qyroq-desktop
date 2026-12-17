@@ -1713,18 +1713,45 @@ async fn execute(
     let mut verified_write = false;
     let mut completed_writes = std::collections::HashSet::new();
     let mut last_exit = None;
-    // Only allow a summary after the last action. No tools or approvals on this turn.
-    for step in 0..=options.max_steps {
-        let summary_only = step == options.max_steps;
-        if summary_only
-            && (!interactive_desktop
+    // Adaptive step budget: the loop runs until the goal is verified, the
+    // user stops it, or the token/timeout budget is exhausted. The old hard
+    // step cap killed runs with work still unverified (BUG-15: "Reached the
+    // limit of 3 steps."). When the budget runs out but work verifiably
+    // remains (a pending browser/app, a pending window, or a plan with
+    // unverified milestones), the budget grows by 8 steps, up to 4
+    // extensions. The token budget (ledger.reserve enforces max_tokens
+    // before every model call) and the run timeout still bound the run.
+    let mut budget = options.max_steps;
+    let mut extensions = 0;
+    for step in 0.. {
+        if step > budget {
+            break;
+        }
+        let summary_only = step == budget;
+        if summary_only {
+            let work_remains = pending_browser
+                || pending_app.is_some()
+                || plan.next_tool().is_some()
+                || context.desktop.pending_window().is_some();
+            if work_remains && interactive_desktop && extensions < 4 {
+                budget += 8;
+                extensions += 1;
+                let _ = events.send(Event::Progress(format!(
+                    "Masih ada pekerjaan yang belum terverifikasi, lanjut {budget} langkah."
+                )));
+                continue;
+            }
+            // Otherwise the original end-of-budget rule: stop here unless
+            // this is a clean summary turn (work done, nothing pending).
+            if !interactive_desktop
                 || tool_calls == 0
                 || pending_browser
                 || pending_app.is_some()
                 || plan.next_tool().is_some()
-                || context.desktop.pending_window().is_some())
-        {
-            break;
+                || context.desktop.pending_window().is_some()
+            {
+                break;
+            }
         }
         if messages.iter().map(|m| m.content.len()).sum::<usize>() > 48 * 1024 {
             let mut tail = vec![];
@@ -1748,7 +1775,7 @@ async fn execute(
                 "Older context was trimmed. The full journal remains available.".into(),
             ));
         }
-        let left = options.max_steps - step;
+        let left = budget - step;
         let mut turn_instructions = std::borrow::Cow::Borrowed(instructions.as_str());
         if interactive_desktop && tool_calls > 0 {
             let phase = if summary_only {
@@ -1794,7 +1821,7 @@ async fn execute(
             .collect::<Vec<_>>()
             .join("\n");
         let _ = events.send(Event::Progress(if tool_calls > 0 && !summary_only {
-            format!("{progress} · Step {}/{}", step + 1, options.max_steps)
+            format!("{progress} · Step {}/{}", step + 1, budget)
         } else {
             progress
         }));
@@ -1854,7 +1881,7 @@ async fn execute(
             .iter()
             .any(|s| lower.contains(s))
         {
-            if nudged || step + 1 == options.max_steps {
+            if nudged || step + 1 == budget {
                 return Err("The model took no action. No result was verified.".into());
             }
             nudged = true;
@@ -1871,7 +1898,7 @@ async fn execute(
                 Err(_) => prints_tool_call(raw),
             };
         if interactive_desktop && printed_call {
-            if format_retries >= 2 || step + 1 == options.max_steps {
+            if format_retries >= 2 || step + 1 == budget {
                 return Err(
                     "Invalid model action format. No actions from this response were executed."
                         .into(),
@@ -1942,7 +1969,7 @@ async fn execute(
         if x_post
             && !draft_checked
             && tool_calls > 0
-            && step + 1 < options.max_steps
+            && step + 1 < budget
             && !matches!(parsed, Ok(Decision::Tool { .. }))
         {
             draft_checked = true;
@@ -1954,12 +1981,7 @@ async fn execute(
         }
         let decision = match parsed {
             Ok(decision) => decision,
-            Err(_)
-                if interactive_desktop
-                    && tool_calls == 0
-                    && !nudged
-                    && step + 1 < options.max_steps =>
-            {
+            Err(_) if interactive_desktop && tool_calls == 0 && !nudged && step + 1 < budget => {
                 nudged = true;
                 messages.push(Message {
                     role: "user".into(),
@@ -1992,7 +2014,7 @@ async fn execute(
                 if tool_calls == 0
                     && !nudged
                     && ((success && !options.conversational) || (interactive_desktop && !success))
-                    && step + 1 < options.max_steps
+                    && step + 1 < budget
                 {
                     nudged = true;
                     messages.push(Message {
@@ -2276,7 +2298,7 @@ async fn execute(
                         "desktop.inspect" | "desktop.scan" | "browser.text"
                     )
                     && output.starts_with("TOOL FAILED:")
-                    && step + 1 < options.max_steps
+                    && step + 1 < budget
                     && [
                         "timed out",
                         "no accessible controls yet",
@@ -2285,7 +2307,7 @@ async fn execute(
                     ]
                     .iter()
                     .any(|s| output.contains(s))
-                    && tool_calls < options.max_steps
+                    && tool_calls < budget
                 {
                     tool_calls += 1;
                     let _ = events.send(Event::Progress(format!("Retrying read of {}", call.name)));
@@ -2484,7 +2506,7 @@ async fn execute(
     let reason = if blocked_repeats >= 3 {
         "The agent repeatedly requested the same terminal command.".to_owned()
     } else {
-        format!("Reached the limit of {} steps.", options.max_steps)
+        format!("Reached the limit of {} steps.", budget)
     };
     let mut detail = recent.into_iter().collect::<Vec<_>>().join("\n");
     if let Some(path) = report_path {

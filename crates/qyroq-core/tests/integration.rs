@@ -2117,6 +2117,58 @@ async fn high_team_requires_plan_and_batched_evidence() {
 }
 
 #[tokio::test]
+async fn adaptive_budget_extends_when_plan_has_unverified_steps() {
+    // BUG-15: a run used to die with "Reached the limit of N steps." even
+    // when its plan still had unverified milestones. With max_steps: 1 and
+    // a one-step plan pending, the budget must grow instead of failing.
+    let f = Fixture::new();
+    let (store, run) = f.run();
+    fs::write(f.work.join("first"), "observed-a").unwrap();
+    let server = Mock::new(|body| {
+        let history = body["messages"].to_string();
+        // Branch on the loop's own user-role messages, not the assistant's
+        // tool-call JSON: the plan registration pushes "Next milestone ...",
+        // and the file.read result arrives as a TOOL RESULT.
+        let content = if history.contains("TOOL RESULT") && history.contains("observed-a") {
+            json!({"kind":"done","success":true,"summary":"Evidence checked"}).to_string()
+        } else if history.contains("Next milestone") {
+            json!({"kind":"tool","name":"file.read","arguments":{"path":"first"}}).to_string()
+        } else {
+            json!({"kind":"tool","name":"agent.plan","arguments":{"steps":[{"role":"research","tool":"file.read","target":"first","expect":"observed-a"}]}}).to_string()
+        };
+        json!({"message":{"content":content},"prompt_eval_count":42,"eval_count":1})
+    });
+    let (tx, _rx) = mpsc::channel();
+    let (_keep, watch) = tokio::sync::watch::channel(false);
+    let reply = agent::run(
+        config(server.url.clone()),
+        vec![Message {
+            role: "user".into(),
+            content: "Read first and verify it".into(),
+        }],
+        Options {
+            workspace: f.work.clone(),
+            max_steps: 1,
+            desktop_browser: true,
+            conversational: true,
+            full_access: true,
+            max_tokens: 200000,
+            ..Default::default()
+        },
+        f.db.clone(),
+        run,
+        watch,
+        tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply.content, "Evidence checked");
+    // agent.plan + file.read + the agent.verify recorded when the plan
+    // step was observed as complete.
+    assert_eq!(store.action_count(run).unwrap(), 3);
+}
+
+#[tokio::test]
 async fn chat_is_one_turn_and_never_dispatches_actions() {
     for answer in [
         "Halo juga!",

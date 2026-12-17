@@ -17,11 +17,20 @@ use std::{path::PathBuf, time::Duration};
 pub fn desktop_level(prompt: &str, workload: TaskLevel, resuming: bool) -> TaskLevel {
     let lower = prompt.to_lowercase();
     let words: Vec<_> = lower.split_whitespace().collect();
+    // A bare calculator task (one calculation, no second action) is Low.
+    // A task with a sequencing word ("dan", "lalu", ...) is multi-part
+    // (open the calculator AND calculate), so it must never be forced to
+    // Low here: 3 steps cannot cover open, inspect, type, and read back.
+    // BUG-15: "buka kalkulator dan menghitung 233+123143" died twice at
+    // the 3-step limit because this rule forced it to Low.
     if !resuming
         && workload == TaskLevel::Low
         && (lower.contains("kalkulator") || lower.contains("calculator"))
         && words.len() <= 8
         && words.iter().any(|w| w.contains('+'))
+        && !words
+            .iter()
+            .any(|w| matches!(*w, "dan" | "lalu" | "kemudian" | "and" | "then"))
     {
         return TaskLevel::Low;
     }
@@ -971,6 +980,26 @@ mod tests {
         assert_eq!(classify("any task", 4, 0), TaskLevel::High);
         assert_eq!(classify("check", 1, 0), TaskLevel::Medium);
         assert_eq!(classify("write a summary", 0, 40_000), TaskLevel::High);
+    }
+
+    #[test]
+    fn desktop_level_calculator_multi_part_is_not_forced_low() {
+        // BUG-15: "buka kalkulator dan menghitung 233+123143" is two jobs
+        // (open the calculator AND calculate). It must not be forced to
+        // Low (3 steps), or the run dies before it can verify anything.
+        assert_eq!(
+            desktop_level(
+                "buka kalkulator dan menghitung 233+123143",
+                TaskLevel::Low,
+                false
+            ),
+            TaskLevel::Medium
+        );
+        // A single calculation with no second part stays Low.
+        assert_eq!(
+            desktop_level("kalkulator 233+123143", TaskLevel::Low, false),
+            TaskLevel::Low
+        );
     }
 
     #[test]
