@@ -1,8 +1,14 @@
 # Qyroq Desktop
 
-## Windows 10 and 11 x64 · Native preview
+## Downloads
 
-[Download qyroq.zip](dist/windows/qyroq.zip) · [Full English guide](docs/WINDOWS.md) · [SHA-256](dist/windows/qyroq.zip.sha256) · [Windows source](https://github.com/gunrflxtion/qyroq-desktop/tree/windows-native)
+[linux.zip](dist/linux.zip) · [window.zip](dist/window.zip) · [SHA-256](dist/SHA256SUMS)
+
+Select **Download raw file**. For Debian or Ubuntu x64, extract linux.zip and install the included .deb package.
+
+## Windows 10 and 11 x64 · Preview
+
+[Full English guide](docs/WINDOWS.md) · [Windows source](https://github.com/gunrflxtion/qyroq-desktop/tree/windows-native)
 
 Select **Download raw file**, extract the ZIP and open **qyroq.exe**. This unsigned preview was tested under Wine 10. Testing on actual Windows 10 and 11 machines is still pending.
 

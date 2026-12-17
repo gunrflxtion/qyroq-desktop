@@ -1,9 +1,9 @@
 # Qyroq Desktop for Windows
 
-**Native x64 preview · Windows 10 22H2 and Windows 11**
+**x64 preview · Windows 10 22H2 and Windows 11**
 Qyroq combines AI chat, local project tools, browser sessions and task automation. Run the Windows executable directly. No Linux subsystem, virtual machine, Rust installation or external terminal is required to start the app.
 
-[Download qyroq.zip](https://github.com/gunrflxtion/qyroq-desktop/blob/main/dist/windows/qyroq.zip) · [ZIP checksum](https://github.com/gunrflxtion/qyroq-desktop/blob/main/dist/windows/qyroq.zip.sha256) · [Windows source](https://github.com/gunrflxtion/qyroq-desktop/tree/windows-native)
+[Download window.zip](https://github.com/gunrflxtion/qyroq-desktop/blob/main/dist/window.zip) · [ZIP checksum](https://github.com/gunrflxtion/qyroq-desktop/blob/main/dist/SHA256SUMS) · [Windows source](https://github.com/gunrflxtion/qyroq-desktop/tree/windows-native)
 
 This preview is unsigned. It was tested under Wine 10 on Linux. Compatibility with actual Windows 10 and 11 systems remains unverified. Use a disposable project for your first session.
 
@@ -11,11 +11,11 @@ This preview is unsigned. It was tested under Wine 10 on Linux. Compatibility wi
 
 1. Sign in to GitHub with access to this private repository. Open the ZIP link and choose **Download raw file**. On iPhone, save the ZIP in Files and transfer it to the Windows PC without extracting it.
 2. In PowerShell, run the command below from the folder containing the download. Compare the output with the linked ZIP checksum. If it differs, discard the archive and download it again.
-3. Right-click **qyroq.zip → Extract All**. Choose a stable folder under your user account, such as `%LOCALAPPDATA%\Programs\Qyroq`. Keep the files together. Keep project files in a separate folder.
+3. Right-click **window.zip → Extract All**. Choose a stable folder under your user account, such as `%LOCALAPPDATA%\Programs\Qyroq`. Keep the files together. Keep project files in a separate folder.
 4. Open **qyroq.exe** as a standard user. If Windows or your organization blocks unsigned software, stop and consult your administrator. Keep security protections enabled.
 
 ```powershell
-Get-FileHash .\qyroq.zip -Algorithm SHA256
+Get-FileHash .\window.zip -Algorithm SHA256
 ```
 
 The included SHA256SUMS covers the executable, optional registration script and extension files. A checksum verifies file integrity. It does not authenticate the publisher.
