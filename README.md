@@ -9,7 +9,7 @@ Select **Download raw file**. For Debian or Ubuntu x64, extract linux.zip and in
 
 ## Windows 10 and 11 x64 · Preview
 
-[Full English guide](docs/WINDOWS.md) · [Windows source](https://github.com/gunrflxtion/qyroq-desktop/tree/windows-native)
+[Full English guide](docs/WINDOWS.md) · [Windows source](https://github.com/gunrflxtion/qyroq-desktop/tree/windows-source-0.3.33)
 
 Select **Download raw file**, extract the ZIP and open **qyroq.exe**. This unsigned preview was tested under Wine 10. Testing on actual Windows 10 and 11 machines is still pending.
 

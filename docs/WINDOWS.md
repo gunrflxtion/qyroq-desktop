@@ -3,7 +3,7 @@
 **x64 preview · Windows 10 22H2 and Windows 11**
 Qyroq combines AI chat, local project tools, browser sessions and task automation. Run the Windows executable directly. No Linux subsystem, virtual machine, Rust installation or external terminal is required to start the app.
 
-[Download window.zip](https://github.com/gunrflxtion/qyroq-desktop/blob/main/dist/window.zip) · [ZIP checksum](https://github.com/gunrflxtion/qyroq-desktop/blob/main/dist/SHA256SUMS) · [Windows source](https://github.com/gunrflxtion/qyroq-desktop/tree/windows-native)
+[Download window.zip](https://github.com/gunrflxtion/qyroq-desktop/blob/main/dist/window.zip) · [ZIP checksum](https://github.com/gunrflxtion/qyroq-desktop/blob/main/dist/SHA256SUMS) · [Windows source](https://github.com/gunrflxtion/qyroq-desktop/tree/windows-source-0.3.33)
 
 This preview is unsigned. It was tested under Wine 10 on Linux. Compatibility with actual Windows 10 and 11 systems remains unverified. Use a disposable project for your first session.
 
@@ -89,10 +89,10 @@ The native PE32+ GUI launched under Wine 10. Eight automated Windows tests passe
 
 ## 8. Build from source
 
-Use the windows-native branch. Install Rust 1.100.1 through rustup, the x64 MSVC toolchain, Visual Studio C++ Build Tools, Windows SDK and CMake. The published executable was cross-compiled with the GNU Windows target. The following native MSVC build path still needs verification on Windows.
+Use the windows-source-0.3.33 source tag. Install Rust 1.100.1 through rustup, the x64 MSVC toolchain, Visual Studio C++ Build Tools, Windows SDK and CMake. The published executable was cross-compiled with the GNU Windows target. The following native MSVC build path still needs verification on Windows.
 
 ```powershell
-git clone --branch windows-native https://github.com/gunrflxtion/qyroq-desktop.git
+git clone --branch windows-source-0.3.33 --single-branch https://github.com/gunrflxtion/qyroq-desktop.git
 cd qyroq-desktop
 rustup target add x86_64-pc-windows-msvc
 cargo build --locked --workspace --target x86_64-pc-windows-msvc
