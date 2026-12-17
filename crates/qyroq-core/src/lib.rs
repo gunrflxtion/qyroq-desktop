@@ -23,6 +23,7 @@ pub mod sandbox;
 pub mod shared_tab;
 pub mod skill_import;
 pub mod store;
+pub mod taskfile;
 pub mod tools;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;

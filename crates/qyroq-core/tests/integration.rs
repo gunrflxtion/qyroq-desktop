@@ -2180,6 +2180,15 @@ async fn adaptive_budget_extends_when_plan_has_unverified_steps() {
             .any(|m| m.content.contains("Rencana:")),
         "milestone note missing from chat"
     );
+    // BUG-16: the run leaves a working file the agent can read back.
+    let task_file = f
+        .work
+        .join(".qyroq")
+        .join("tasks")
+        .join(format!("{run}.md"));
+    let task = fs::read_to_string(&task_file).unwrap();
+    assert!(task.contains("Goal: Read first and verify it"), "{task}");
+    assert!(task.contains("Rencana:"), "{task}");
 }
 
 #[tokio::test]

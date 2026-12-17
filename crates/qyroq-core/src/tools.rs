@@ -300,7 +300,15 @@ impl Context {
                 let found=text.lines().enumerate().filter(|(_,line)|line.contains(query)).take(21).map(|(line,text)|json!({"line":line,"excerpt":text.chars().take(128).collect::<String>()})).collect::<Vec<_>>();
                 Ok(json!({"truncated":found.len()>20,"matches":found.into_iter().take(20).collect::<Vec<_>>()} ).to_string())
             }
-            "run.journal" => Ok(self.store.action_overview(self.run)?),
+            "run.journal" => {
+                let overview = self.store.action_overview(self.run)?;
+                let task = crate::taskfile::read(&self.workspace, self.run).unwrap_or_default();
+                if task.trim().is_empty() {
+                    Ok(overview)
+                } else {
+                    Ok(format!("Task file:\n{task}\nAction journal:\n{overview}"))
+                }
+            }
             "file.list" => {
                 let relative = args.get("path").and_then(Value::as_str).unwrap_or(".");
                 let dir = safe_open(&self.workspace, relative, false, false)?;
