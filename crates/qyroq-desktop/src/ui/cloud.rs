@@ -17,8 +17,10 @@ pub enum Action {
 
 impl App {
     pub(super) fn cloud_settings(&self) -> Element<'_, Message> {
-        let available =
-            !self.syncing && !self.busy && !self.automation.pending() && !self.restoring_checkpoint;
+        let available = !self.syncing
+            && self.tasks.is_empty()
+            && !self.automation.pending()
+            && !self.restoring_checkpoint;
         let enabled = available && !self.sync_repo.trim().is_empty();
         column![
             text("Private GitHub repository").size(13),
@@ -75,7 +77,7 @@ impl App {
 
             Action::Sync(pull)
                 if !self.syncing
-                    && !self.busy
+                    && self.tasks.is_empty()
                     && !self.automation.pending()
                     && !self.restoring_checkpoint =>
             {

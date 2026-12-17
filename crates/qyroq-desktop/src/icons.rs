@@ -14,6 +14,11 @@ pub enum Icon {
     General,
     Appearance,
     Provider,
+    NavBack,
+    NavForward,
+    Reload,
+    Chat,
+    Bookmark,
     Browser,
     CloudSync,
     Plugins,
@@ -62,6 +67,11 @@ pub fn view<'a>(icon: Icon) -> svg::Svg<'a, Theme> {
             "<path d='M4 7h7m4 0h5M4 17h3m4 0h9'/><circle cx='13' cy='7' r='2'/><circle cx='9' cy='17' r='2'/>"
         }
         Icon::Appearance => "<path d='m14 3 7 7-9 9-7-7zM5 12l-2 9 9-2M12 5l7 7'/>",
+        Icon::NavBack => "<path d='M20 12H4m7-7-7 7 7 7'/>",
+        Icon::NavForward => "<path d='M4 12h16m-7-7 7 7-7 7'/>",
+        Icon::Reload => "<path d='M20 11a8 8 0 1 0-2 7M20 4v7h-7'/>",
+        Icon::Chat => "<path d='M21 11.5a9 9 0 0 1-13 8L3 21l1.5-5A9 9 0 1 1 21 11.5Z'/>",
+        Icon::Bookmark => "<path d='M6 4q0-1 1-1h10q1 0 1 1v17l-6-4-6 4Z'/>",
         Icon::Browser => {
             "<circle cx='12' cy='12' r='9'/><ellipse cx='12' cy='12' rx='4' ry='9'/><path d='M3 12h18'/>"
         }

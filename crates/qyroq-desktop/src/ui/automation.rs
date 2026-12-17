@@ -305,7 +305,9 @@ impl App {
                 }
                 Ok(())
             }
-            Action::Run if settings.can_run() && !self.busy && !self.restoring_checkpoint => {
+            Action::Run
+                if settings.can_run() && self.tasks.is_empty() && !self.restoring_checkpoint =>
+            {
                 if let Some(id) = settings.selected {
                     let database = self.database.clone();
                     let (events, _) = mpsc::channel();
@@ -368,7 +370,7 @@ impl App {
     pub(super) fn automation_settings(&self) -> Element<'_, Message> {
         let settings = &self.automation;
         let edit = settings.can_edit();
-        let run = settings.can_run() && !self.busy && !self.restoring_checkpoint;
+        let run = settings.can_run() && self.tasks.is_empty() && !self.restoring_checkpoint;
         let msg = Message::Automation;
         let control = |label, action, enabled: bool| {
             button(label)

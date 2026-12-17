@@ -5,7 +5,7 @@
 [linux.zip](dist/linux.zip) · [window.zip](dist/window.zip) · [SHA-256](dist/SHA256SUMS) ·
 [Build and test report](docs/BUILD-1.100.1.md)
 
-Select **Download raw file**. For Debian or Ubuntu x64, extract linux.zip and install the included .deb package.
+Select **Download raw file**. For Debian or Ubuntu x64, extract linux.zip and install the included .deb package. Close Qyroq before upgrading to 0.3.33-2, then launch it again.
 
 ## Windows 10 and 11 x64 · Preview
 
@@ -61,23 +61,15 @@ uses Rust, Iced, wgpu, cosmic-text shaping, Taffy layout, and SVG icons.
 
 The Settings icon uses the supplied [Icons8 asset](https://icons8.com).
 
-## Signed-in browser
+## Linux workspace tabs
 
-Choose **Use Chrome** or **Use Firefox** in **Settings → Browser**.
-The choice persists across Qyroq restarts. Qyroq attaches to an enabled
-local debugging endpoint or starts the installed browser with a dedicated
-profile in its data directory. The personal browser can remain open.
+Expand the right sidebar using the panel icon in the upper-right corner. Select an agent and choose a tool. Review, Terminal, Open File, Agent Setting and Browser open above the composer. Use Chat to return to the conversation.
 
-To reuse a personal session, enable remote debugging in Chrome or select
-the port of a Firefox instance started with WebDriver BiDi. For a dedicated
-profile, sign in manually once in its window. The browser retains the
-session until sign-out or expiry. **Use temporary browser** selects an
-isolated session explicitly.
+- **Agent Setting** opens the selected agent’s Skills, Memory, Soul, Identity, User and Agents files.
+- **Browser** opens the central preview. Enter a URL and press Enter. Use the navigation buttons to go back, forward or reload.
+- **Settings → Browser** controls the session for the selected agent. Use **Private session** for temporary browsing, **Qyroq profile** for persistent sign-in, or **Current tab** to read a page explicitly shared with the [Qyroq Tab extension](browser-extension/README.md).
 
-Sign in yourself in the browser. Qyroq uses the session through its tab and
-keeps credential storage in the browser. Browser text retrieved for a task
-is sent to the configured AI provider as tool output. Disable remote
-debugging in Chrome or close the debugging Firefox instance when finished.
+Pages read by an agent may be sent to the configured model provider. Only share content you are authorized to disclose.
 
 ## Desktop tasks
 
@@ -89,15 +81,7 @@ can submit an approved draft through an accessible Send button or Enter on
 the verified focused input. Apps that hide their interface from AT-SPI need
 accessibility support enabled before their controls can be used.
 
-The desktop agent asks for **Allow Once** on each important action,
-including app access, browser actions, file writes, and terminal commands.
-Entering a draft and sending it are separate actions. Denying an action
-stops the task. Scheduled workflows still follow their saved grants and
-do not control the desktop.
-
-If the signed-in browser cannot connect, an approved navigation can open
-in a temporary profile. Qyroq reports the switch, and the temporary
-profile has no account session.
+Review the target and arguments before approving. **Allow for This Task** covers subsequent actions during the same task, including actions in other applications. Use it only when the entire task is trusted. Denying an action stops the task.
 
 ## Workspace
 

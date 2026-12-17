@@ -1,17 +1,27 @@
 pub mod agent;
+pub mod agent_files;
+pub mod attachments;
 pub mod automation;
+pub mod browser_profile;
 pub mod checkpoints;
 pub mod cloud_sync;
 pub mod desktop;
+mod dsml;
 pub mod engine;
 pub mod hybrid;
 pub mod integrations;
+pub mod intent;
 mod native_tools;
 mod persistence;
+mod plan;
 pub mod plugins;
 pub mod provider;
 pub mod red_team;
+mod report;
+mod runtime;
 pub mod sandbox;
+pub mod shared_tab;
+pub mod skill_import;
 pub mod store;
 pub mod tools;
 

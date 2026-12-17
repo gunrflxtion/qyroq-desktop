@@ -192,6 +192,35 @@ mod tests {
             Ok(Some(("old".into(), "ignored".into()))),
         ));
         assert!(matches!(app.workspace_panel, WorkspacePanel::Chat));
+        let _ = app.update(Message::OpenFile);
+        let _ = app.update(Message::OpenedFile(
+            app.panel_request,
+            Ok(Some(("example.txt".into(), "sample".into()))),
+        ));
+        let _ = app.update(Message::AgentSettings);
+        let _ = app.update(Message::SwitchTab(ToolTab::Browser));
+        assert_eq!(
+            app.tabs,
+            [
+                ToolTab::Review,
+                ToolTab::Terminal,
+                ToolTab::File,
+                ToolTab::Settings,
+                ToolTab::Browser
+            ]
+        );
+        let _ = app.update(Message::SwitchTab(ToolTab::File));
+        assert!(matches!(&app.workspace_panel,WorkspacePanel::File{text,..} if text=="sample"));
+        let _ = app.update(Message::CloseTab(ToolTab::Browser));
+        assert_eq!(app.current_tab(), ToolTab::File);
+        let _ = app.update(Message::SwitchTab(ToolTab::Review));
+        assert!(matches!(&app.workspace_panel,WorkspacePanel::Review{text,..} if text=="current"));
+        let _ = app.update(Message::CloseTab(ToolTab::Review));
+        assert_eq!(app.current_tab(), ToolTab::Chat);
+        assert_eq!(
+            app.tabs,
+            [ToolTab::Terminal, ToolTab::File, ToolTab::Settings]
+        );
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
     }

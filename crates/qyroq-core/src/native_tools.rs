@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const CATALOG: &str = "file.list {path?}; file.read {path,start_line?:0,max_lines?:200}; file.search {path,query}; file.write {path,content}; file.patch {path,old,new}; terminal.run {argv:[program,args]}; git.status {}; git.diff {}; git.log {}; browser.navigate {url}; browser.click {selector}; browser.type {selector,text}; browser.text {selector?}; browser.wait {selector}; browser.screenshot {path}";
+pub const CATALOG: &str = "file.list {path?}; file.read {path,start_line?:0,max_lines?:200}; file.search {path,query}; file.write {path,content}; report.pdf {path,content} creates a new verified PDF from plain text at a relative workspace path; file.patch {path,old,new}; terminal.run {argv:[program,args]}; git.status {}; git.diff {}; git.log {}; skill.add {url, name?} fetches a skill (SKILL.md) from a GitHub link (a file, a folder, or a repo) or any direct markdown URL and adds it to this agent's own skills; the name is derived from the link unless name is given; browser.navigate {url}; browser.click {selector}; browser.fields {} lists editable fields and CSS selectors; browser.type {selector,text} fills one field; browser.text {selector?}; browser.wait {selector}; browser.screenshot {path}";
 
 fn value<'a>(call: &'a Call, key: &str) -> Result<&'a str> {
     call.arguments
@@ -55,6 +55,29 @@ pub async fn execute(workspace: &Path, call: &Call) -> Option<Result<String>> {
     }
     Some(run(workspace, call).await)
 }
+
+pub(crate) fn command_timeout(call: &Call) -> Result<u64> {
+    let Some(timeout) = call.arguments.get("timeout_secs") else {
+        return Ok(30);
+    };
+    let timeout = timeout
+        .as_u64()
+        .filter(|seconds| (1..=600).contains(seconds))
+        .ok_or("timeout_secs must be an integer from 1 to 600")?;
+    let argv = call.arguments["argv"].as_array();
+    let cargo_verification = argv.is_some_and(|argv| {
+        argv.first().and_then(serde_json::Value::as_str) == Some("cargo")
+            && matches!(
+                argv.get(1).and_then(serde_json::Value::as_str),
+                Some("build" | "check" | "test" | "clippy")
+            )
+    });
+    if !cargo_verification {
+        return Err("timeout_secs is supported for cargo build, check, test, and clippy".into());
+    }
+    Ok(timeout)
+}
+
 async fn run(workspace: &Path, call: &Call) -> Result<String> {
     let args = &call.arguments;
     match call.name.as_str() {
@@ -172,7 +195,12 @@ async fn run(workspace: &Path, call: &Call) -> Result<String> {
                 .args(&argv[1..])
                 .current_dir(workspace)
                 .env_remove("QYROQ_API_KEY");
-            sandbox::output(command, 30).await
+            let timeout = if call.name == "terminal.run" {
+                command_timeout(call)?
+            } else {
+                30
+            };
+            sandbox::output(command, timeout).await
         }
     }
 }

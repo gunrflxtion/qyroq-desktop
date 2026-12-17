@@ -21,6 +21,7 @@ pub struct Call {
 }
 
 pub struct Context {
+    pub(crate) documents: Vec<crate::attachments::Document>,
     pub workspace: PathBuf,
     pub full_access: bool,
     pub store: Store,
@@ -33,8 +34,9 @@ pub struct Context {
     pub(crate) requested_browser: bool,
     pub(crate) allowed_calls: std::collections::HashSet<String>,
     pub(crate) task_approvals: Vec<crate::agent::TaskApproval>,
+    pub(crate) desktop_lease: Option<tokio::sync::MutexGuard<'static, ()>>,
     pub desktop: crate::desktop::Desktop,
-    browser_fallback: bool,
+    pub(crate) browser_fallback: bool,
     pub plugins: Vec<crate::plugins::Plugin>,
     pub events: Option<std::sync::mpsc::Sender<crate::agent::Event>>,
     database: PathBuf,
@@ -42,15 +44,18 @@ pub struct Context {
     pub hybrid: Option<crate::hybrid::HybridTarget>,
     /// Keep routing terminal steps to the cloud after a local timeout.
     pub escalated: bool,
+    pub(crate) codespace_lease: Option<crate::hybrid::Lease>,
     cloud_shell_ready: bool,
 }
 
-pub const CATALOG: &str = "file.list {path?}; file.read {path,start_line?:0,max_lines?:200}; file.search {path,query}; file.write {path,content}; file.patch {path,old,new} replaces exactly one occurrence (preferred for edits); run.journal {}; checkpoint.restore {action_id}; terminal.run {argv:[program,args],network?:bool}; git.status {}; git.diff {}; git.log {}; memory.search {query?}; memory.save {content}; memory.delete {id}; mcp.list {}; mcp.call {tool,arguments}; lsp.symbols {query?}; lsp.hover {path,line,character}; lsp.definition {path,line,character}; lsp.completion {path,line,character}; lsp.diagnostics {path}; browser.navigate {url}; browser.click {selector}; browser.type {selector,text}; browser.text {selector?}; browser.wait {selector}; browser.screenshot {path}; browser.import_cookies {source:\"firefox\",domains?:[\"x.com\"]} imports sign-in cookies from Firefox into the browser, all sites when domains is empty";
+pub const CATALOG: &str = "file.list {path?}; file.read {path,start_line?:0,max_lines?:200}; file.search {path,query}; file.write {path,content}; report.pdf {path,content} creates a new workspace PDF from plain text; file.patch {path,old,new} replaces exactly one occurrence (preferred for edits); run.journal {}; checkpoint.restore {action_id}; terminal.run {argv:[program,args],network?:bool}; git.status {}; git.diff {}; git.log {}; memory.search {query?}; memory.save {content}; memory.delete {id}; skill.add {url, name?} fetches a skill (SKILL.md) from a GitHub link (a file, a folder, or a repo) or any direct markdown URL and adds it to this agent's own skills; the name is derived from the link unless name is given; mcp.list {}; mcp.call {tool,arguments}; lsp.symbols {query?}; lsp.hover {path,line,character}; lsp.definition {path,line,character}; lsp.completion {path,line,character}; lsp.diagnostics {path}; browser.navigate {url}; browser.click {selector}; browser.network {} approved localhost same-origin status and duration only; browser.fields {} lists editable fields and CSS selectors; browser.type {selector,text} fills one field; browser.text {selector?}; browser.wait {selector}; browser.screenshot {path}; browser.import_cookies {source:\"firefox\",domains?:[\"x.com\"]} imports sign-in cookies from Firefox into the browser, all sites when domains is empty";
 
 pub fn read_only(name: &str) -> bool {
     matches!(
         name,
-        "file.list"
+        "skill.read"
+            | "attachment.read"
+            | "file.list"
             | "desktop.apps"
             | "file.read"
             | "file.search"
@@ -179,6 +184,7 @@ impl Context {
         Ok(Self {
             workspace,
             full_access: false,
+            documents: vec![],
             store,
             run,
             mcp,
@@ -189,6 +195,7 @@ impl Context {
             requested_browser: false,
             allowed_calls: Default::default(),
             task_approvals: Vec::new(),
+            desktop_lease: None,
             desktop: crate::desktop::Desktop::default(),
             browser_fallback: false,
             plugins: vec![],
@@ -196,10 +203,35 @@ impl Context {
             database: database.to_path_buf(),
             hybrid: None,
             escalated: false,
+            codespace_lease: None,
             cloud_shell_ready: false,
         })
     }
     pub async fn execute(&mut self, call: &Call, action: i64) -> Result<String> {
+        if matches!(call.name.as_str(), "file.read" | "file.search") {
+            use std::os::unix::fs::{FileExt, OpenOptionsExt};
+            let path = string(&call.arguments, "path")?;
+            let file = if self.full_access {
+                File::options()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(self.workspace.join(path))?
+            } else {
+                safe_open(&self.workspace, path, false, false)?
+            };
+            let meta = file.metadata()?;
+            if !meta.is_file() {
+                return Err("Expected a regular file".into());
+            }
+            let mut header = [0; 4];
+            let zip = file.read_at(&mut header, 0)? == 4
+                && matches!(&header, b"PK\x03\x04" | b"PK\x05\x06");
+            if zip || meta.len() > 262144 || call.arguments.get("offset").is_some() {
+                let doc = crate::attachments::Document::new(file, zip)?;
+                let args = call.arguments.clone();
+                return tokio::task::spawn_blocking(move || doc.page(&args)).await?;
+            }
+        }
         let checkpointed =
             if self.full_access && matches!(call.name.as_str(), "file.write" | "file.patch") {
                 crate::checkpoints::workspace_write(&self.workspace, call)?
@@ -285,10 +317,17 @@ impl Context {
                 entries.sort();
                 Ok(entries.join("\n"))
             }
-            "file.write" | "file.patch" => {
+            "file.write" | "file.patch" | "report.pdf" => {
                 let path = string(args, "path")?;
                 let patched;
-                let content = if call.name == "file.patch" {
+                let pdf;
+                let content = if call.name == "report.pdf" {
+                    if !path.ends_with(".pdf") {
+                        return Err("Choose a .pdf path".into());
+                    }
+                    pdf = crate::report::render(string(args, "content")?).await?;
+                    pdf.as_slice()
+                } else if call.name == "file.patch" {
                     let current = String::from_utf8(read_file(&self.workspace, path)?)?;
                     let old = string(args, "old")?;
                     if old.is_empty()
@@ -325,6 +364,9 @@ impl Context {
                         None
                     }
                 };
+                if call.name == "report.pdf" && previous.is_some() {
+                    return Err("Report already exists. Choose a new name.".into());
+                }
                 self.store.save_backup(action, path, previous.as_deref())?;
                 self.store.backup_hash(action, content)?;
                 let mut file = if previous.is_none() {
@@ -339,6 +381,9 @@ impl Context {
                 file.seek(SeekFrom::Start(0))?;
                 file.write_all(content)?;
                 file.sync_all()?;
+                if read_file(&self.workspace, path)? != content {
+                    return Err("File changed during verification. Inspect the checkpoint.".into());
+                }
                 Ok(format!(
                     "Saved {} bytes. Checkpoint action_id={action}",
                     content.len()
@@ -374,6 +419,9 @@ impl Context {
                         .await?
                     {
                         return Ok(output);
+                    }
+                    if target.codespace.is_some() && self.codespace_lease.is_none() {
+                        self.codespace_lease = Some(crate::hybrid::Lease::acquire(target).await?);
                     }
                     if !self.cloud_shell_ready && target.codespace.is_none() {
                         let client_id = self.store.setting("hybrid:client_id", "")?;
@@ -465,6 +513,86 @@ impl Context {
                 )?;
                 Ok("Memory entry deleted".into())
             }
+            "skill.learn" if self.desktop_browser => {
+                let name = string(args, "name")?;
+                let content = string(args, "content")?;
+                if content.trim().is_empty() || content.len() > 4096 {
+                    return Err("Provide a procedure of 1–4096 bytes".into());
+                }
+                let session = self.store.session_for_run(self.run)?;
+                let tx = self.store.0.unchecked_transaction()?;
+                if crate::agent_files::list_skills(&self.store, session)?
+                    .iter()
+                    .any(|n| n == name)
+                {
+                    return Err("Choose a new skill name".into());
+                }
+                crate::agent_files::save_skill(&self.store, session, name, content)?;
+                tx.commit()?;
+                Ok(format!("Saved skill {name} for future tasks in this chat"))
+            }
+            "attachment.read" | "skill.bundle" => {
+                let id = args["id"]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or("Invalid document id")?;
+                let doc = self
+                    .documents
+                    .get(id)
+                    .ok_or("No such attachment in this run")?
+                    .clone();
+                if call.name == "attachment.read" {
+                    let request = args.clone();
+                    return tokio::task::spawn_blocking(move || doc.page(&request)).await?;
+                }
+                let skills = tokio::task::spawn_blocking(move || doc.skills()).await??;
+                crate::skill_import::install(
+                    &self.store,
+                    self.store.session_for_run(self.run)?,
+                    skills,
+                )
+            }
+            "skill.read" => {
+                let session = self.store.session_for_run(self.run)?;
+                let text =
+                    crate::agent_files::load_skill(&self.store, session, string(args, "name")?)?;
+                let offset = args["offset"].as_u64().unwrap_or_default() as usize;
+                let rest = text
+                    .get(offset..)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("Unknown skill or invalid offset")?;
+                let n = rest.floor_char_boundary(4096);
+                Ok(format!(
+                    "next_offset={}\n{}",
+                    if n < rest.len() {
+                        (offset + n).to_string()
+                    } else {
+                        "end".into()
+                    },
+                    &rest[..n]
+                ))
+            }
+            "skill.add" => {
+                let url = string(args, "url")?;
+                let name = args.get("name").and_then(Value::as_str);
+                let session = self.store.session_for_run(self.run)?;
+                if session == 0 {
+                    return Err(
+                        "This run has no agent session; add skills from the desktop app's Agent Setting panel."
+                            .into(),
+                    );
+                }
+                if name.is_none()
+                    && let Some(repo) = crate::skill_import::github_repo(url)
+                {
+                    let bundle = crate::skill_import::repository_skills(&repo).await?;
+                    return crate::skill_import::install(&self.store, session, bundle);
+                }
+                let (source, content) = crate::skill_import::fetch(url).await?;
+                let name = crate::skill_import::derive_name(url, name)?;
+                crate::agent_files::save_skill(&self.store, session, &name, &content)?;
+                Ok(json!({"skill": name, "source": source, "bytes": content.len(), "note": "Added to this agent's skills. It is listed in Agent Setting > Skills."}).to_string())
+            }
             "plugin.list" => Ok(serde_json::to_string(
                 &self
                     .plugins
@@ -508,35 +636,56 @@ impl Context {
             "lsp.symbols" | "lsp.hover" | "lsp.definition" | "lsp.completion"
             | "lsp.diagnostics" => crate::integrations::lsp(&self.workspace, &self.lsp, call).await,
             name if name.starts_with("desktop.") && self.desktop_browser => {
+                if name == "desktop.open"
+                    && self.browser_session == crate::integrations::BrowserSession::Temporary
+                    && [
+                        "chrome",
+                        "firefox",
+                        "chromium",
+                        "chromium-browser",
+                        "brave-browser",
+                        "microsoft-edge",
+                        "browser",
+                    ]
+                    .iter()
+                    .any(|id| {
+                        crate::desktop::app_matches(id, args["app"].as_str().unwrap_or_default())
+                    })
+                {
+                    return Err(
+                        "Use browser.navigate inside Qyroq or select Import Browser in Settings."
+                            .into(),
+                    );
+                }
                 self.desktop.execute(call).await
             }
             name if name.starts_with("browser.") => {
+                if let crate::integrations::BrowserSession::Shared(key) = self.browser_session {
+                    if !self.desktop_browser || !args.as_object().is_some_and(|a| a.is_empty()) {
+                        return Err(
+                            "Use browser.text {} or browser.network {} for a shared tab.".into(),
+                        );
+                    }
+                    return crate::shared_tab::request(key, name).await;
+                }
                 if name == "browser.screenshot" {
                     self.store
                         .save_backup(action, string(args, "path")?, None)?;
                 }
                 if self.browser.is_none() {
                     let session = self.browser_session;
-                    use crate::integrations::{Browser, BrowserSession};
-                    let browser = match session {
-                        BrowserSession::Firefox(port)
-                            if self.desktop_browser && name == "browser.navigate" =>
-                        {
-                            Browser::open_requested_firefox(port).await
-                        }
-                        BrowserSession::Chrome
-                            if self.desktop_browser && name == "browser.navigate" =>
-                        {
-                            Browser::open_installed_chrome().await
-                        }
-                        _ => Browser::open(session, self.desktop_browser).await,
-                    };
+                    let browser =
+                        crate::integrations::Browser::open(session, self.desktop_browser).await;
                     self.browser = Some(match browser {
                         Ok(browser) => browser,
                         Err(error)
                             if name == "browser.navigate"
-                                && session != crate::integrations::BrowserSession::Temporary
-                                && (!self.desktop_browser || !session.available()) =>
+                                && matches!(
+                                    session,
+                                    crate::integrations::BrowserSession::Chrome
+                                        | crate::integrations::BrowserSession::Firefox(_)
+                                )
+                                && !self.desktop_browser =>
                         {
                             let browser = crate::integrations::Browser::launch(
                                 self.desktop_browser,
@@ -557,6 +706,24 @@ impl Context {
                     .ok_or("The browser is unavailable")?
                     .execute(call, &self.workspace)
                     .await;
+                if self.desktop_browser
+                    && self.browser_session == crate::integrations::BrowserSession::Temporary
+                    && matches!(name, "browser.navigate" | "browser.text" | "browser.click")
+                    && let (Ok(output), Some(events), Some(browser)) =
+                        (&result, &self.events, &mut self.browser)
+                {
+                    let _ = events.send(crate::agent::Event::BrowserPreview(
+                        output.chars().take(16384).collect(),
+                        browser.preview_jpeg().await,
+                    ));
+                }
+                if name == "browser.navigate"
+                    && self.desktop_browser
+                    && let (Err(error), Some(events)) = (&result, &self.events)
+                {
+                    let _ =
+                        events.send(crate::agent::Event::BrowserPreview(error.to_string(), None));
+                }
                 if result.is_ok() && name == "browser.screenshot" {
                     let mut bytes = vec![];
                     safe_open(&self.workspace, string(args, "path")?, false, false)?

@@ -4,7 +4,9 @@ Both packages use the optimized release profile and locked dependencies. Check t
 
 ## Linux x86-64
 
-The workspace passed formatting, Clippy with warnings denied, and 78 tests. The systemd timer test requires a running user manager and was skipped. The GUI test used the executable extracted from the Debian package on Xvfb with Mesa and a local mock provider. It exercised settings, model selection, approvals, file writing and verification, panel changes, session restore and cancellation. This does not verify live accounts or cloud quotas.
+Linux package 0.3.33-2 restores the Agent Setting and Browser cards from Qyroq Desktop v3 (68318d5). The previous Linux package used an older three-card inspector. The Windows archive is unchanged.
+
+Formatting and Clippy passed. The workspace passed 139 tests. Two paid provider tests and the systemd user timer test were skipped. Run `python3 scripts/smoke-inspector.py` after a release build to check both cards and local navigation. The test uses Xvfb, xdotool, Tesseract, Pillow and Chromium. See [Agent Setting](screenshots/agent-setting.png) and [Browser](screenshots/browser-page.png).
 
 ## Windows x86-64
 

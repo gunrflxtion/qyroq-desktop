@@ -54,7 +54,7 @@ pub fn list(store: &Store, workspace: &Path, session: i64) -> Result<Vec<Checkpo
          JOIN runs r ON r.id=a.run_id
          JOIN run_workspaces w ON w.run_id=r.id
          WHERE r.session_id=?1 AND w.scope=?2
-           AND a.tool IN ('file.write','file.patch')
+           AND a.tool IN ('file.write','file.patch','report.pdf')
            AND a.state IN ('completed','uncertain') AND b.written_hash!=''
          ORDER BY a.id DESC LIMIT 100",
     )?;
@@ -81,7 +81,7 @@ pub fn restore(store: &Store, workspace: &Path, session: i64, checkpoint: i64) -
             "SELECT a.run_id FROM actions a JOIN runs r ON r.id=a.run_id
          JOIN backups b ON b.action_id=a.id JOIN run_workspaces w ON w.run_id=r.id
          WHERE a.id=?1 AND r.session_id=?2 AND w.scope=?3
-           AND a.tool IN ('file.write','file.patch')
+           AND a.tool IN ('file.write','file.patch','report.pdf')
            AND a.state IN ('completed','uncertain') AND b.written_hash!=''
            AND NOT EXISTS (
                SELECT 1 FROM runs active JOIN run_workspaces aw ON aw.run_id=active.id
