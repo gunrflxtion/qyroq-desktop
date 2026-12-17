@@ -59,6 +59,9 @@ impl Plan {
     pub(crate) fn next_tool(&self) -> Option<&str> {
         self.remaining.front().map(|m| m.tool.as_str())
     }
+    pub(crate) fn remaining(&self) -> usize {
+        self.remaining.len()
+    }
     pub(crate) fn next(&self) -> Option<String> {
         self.remaining.front().map(|m| {
             format!(

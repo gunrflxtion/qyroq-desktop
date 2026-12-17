@@ -2120,6 +2120,89 @@ async fn high_team_requires_plan_and_batched_evidence() {
 }
 
 #[tokio::test]
+async fn team_workers_run_tools_and_return_evidence() {
+    // Point 6: sub-agents used to be advisor-only (one file read, then
+    // advice). The Planner worker now calls file.read itself and returns
+    // the evidence; the coordinator's final answer cites the file only
+    // the worker read.
+    let f = Fixture::new();
+    let (store, run) = f.run();
+    fs::write(f.work.join("first"), "observed-a").unwrap();
+    fs::write(f.work.join("second"), "observed-b").unwrap();
+    fs::write(f.work.join("third"), "observed-c").unwrap();
+    let server = Mock::new(|body| {
+        let system = body["messages"][0]["content"].as_str().unwrap();
+        let history = body["messages"].to_string();
+        let content = if system.contains("Qyroq Planner") {
+            if history.contains("observed-c") {
+                "Planner: third says observed-c".into()
+            } else {
+                json!({"kind":"tool","name":"file.read","arguments":{"path":"third"}}).to_string()
+            }
+        } else if system.contains("Qyroq Reviewer") {
+            "Reviewer: checked".into()
+        } else if history.contains("observed-a")
+            && history.contains("observed-b")
+            && history.contains("observed-c")
+            && history.contains("TOOL RESULT")
+        {
+            json!({"kind":"done","success":true,"summary":"Evidence checked: observed-c"})
+                .to_string()
+        } else if history.contains("Next milestone") {
+            json!({"kind":"tool","name":"agent.batch","arguments":{"paths":["first","second"]}})
+                .to_string()
+        } else if history.contains("Register agent.plan with observable checks first") {
+            json!({"kind":"tool","name":"agent.plan","arguments":{"steps":[{"role":"research","tool":"file.read","target":"first","expect":"observed-a"},{"role":"research","tool":"file.read","target":"second","expect":"observed-b"}]}}).to_string()
+        } else {
+            // First coordinator call: the team analysis must already
+            // carry the worker's evidence.
+            assert!(
+                history.contains("observed-c"),
+                "worker did not read third: {history}"
+            );
+            json!({"kind":"done","success":true,"summary":"premature"}).to_string()
+        };
+        json!({"message":{"content":content},"prompt_eval_count":42,"eval_count":1})
+    });
+    let (tx, _rx) = mpsc::channel();
+    let (_keep, watch) = tokio::sync::watch::channel(false);
+    let reply = agent::run(
+        config(server.url.clone()),
+        vec![Message {
+            role: "user".into(),
+            content: "Compare notes".into(),
+        }],
+        Options {
+            workspace: f.work.clone(),
+            team: true,
+            max_steps: 48,
+            desktop_browser: true,
+            conversational: true,
+            full_access: true,
+            max_tokens: 200000,
+            ..Default::default()
+        },
+        f.db.clone(),
+        run,
+        watch,
+        tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply.content, "Evidence checked: observed-c");
+    // The worker's file.read is journaled alongside the coordinator's
+    // two batch reads: 3 file.read actions, not 2.
+    assert_eq!(
+        store
+            .action_overview(run)
+            .unwrap()
+            .matches("file.read")
+            .count(),
+        3
+    );
+}
+
+#[tokio::test]
 async fn adaptive_budget_extends_when_plan_has_unverified_steps() {
     // BUG-15: a run used to die with "Reached the limit of N steps." even
     // when its plan still had unverified milestones. With max_steps: 1 and
