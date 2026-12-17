@@ -2457,7 +2457,7 @@ async fn execute(
                             verification_nudged = false;
                         }
                         "desktop.activate" | "desktop.press" => {
-                            pending_app = clicked_app;
+                            pending_app = clicked_app.clone();
                             evidence = None;
                             verification_nudged = false;
                         }
@@ -2495,14 +2495,30 @@ async fn execute(
                         pending_browser = false;
                         evidence = None;
                     }
-                    if completed
-                        && call.name == "desktop.inspect"
-                        && pending_app.as_ref().is_some_and(|app| {
-                            call.arguments["app"].as_str().is_some_and(|requested| {
-                                crate::desktop::app_matches(requested, app)
-                            })
-                        })
-                    {
+                    // Any completed observation of the pending app clears
+                    // it: inspect and search by app argument, read by the
+                    // element's owning app, scan by window title. The
+                    // earlier fix only accepted inspect, so run 10 still
+                    // failed: the agent verified with desktop.read (35
+                    // read back) and the gate never cleared.
+                    let observed_pending_app = completed
+                        && pending_app
+                            .as_ref()
+                            .is_some_and(|app| match call.name.as_str() {
+                                "desktop.inspect" | "desktop.search" => {
+                                    call.arguments["app"].as_str().is_some_and(|requested| {
+                                        crate::desktop::app_matches(requested, app)
+                                    })
+                                }
+                                "desktop.read" => clicked_app
+                                    .as_ref()
+                                    .is_some_and(|owner| crate::desktop::app_matches(owner, app)),
+                                "desktop.scan" => call.arguments["window"]
+                                    .as_str()
+                                    .is_some_and(|title| crate::desktop::app_matches(title, app)),
+                                _ => false,
+                            });
+                    if observed_pending_app {
                         pending_app = None;
                         evidence = None;
                     }
