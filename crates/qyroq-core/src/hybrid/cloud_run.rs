@@ -43,7 +43,7 @@ fn job_project(job: &str) -> Result<&str> {
         {
             Ok(project)
         }
-        _ => Err("Gunakan format projects/PROJECT/locations/REGION/jobs/JOB".into()),
+        _ => Err("Use the format projects/PROJECT/locations/REGION/jobs/JOB".into()),
     }
 }
 

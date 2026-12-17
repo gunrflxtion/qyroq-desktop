@@ -124,7 +124,7 @@ impl App {
                 }
             }
             Message::DeleteAgent(_) => {
-                self.status = "Hentikan tugas aktif sebelum menghapus agen.".into()
+                self.status = "Stop the active task before deleting this agent.".into()
             }
             Message::RenameAgent(id) => {
                 self.agent_menu = None;

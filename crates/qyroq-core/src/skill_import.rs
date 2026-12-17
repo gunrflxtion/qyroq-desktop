@@ -298,7 +298,7 @@ pub fn install(
     }
     tx.commit()?;
     Ok(format!(
-        "{} skill ditambahkan, {} sudah ada. Agent Setting → Skills. {}",
+        "Skills added: {}. Already installed: {}. Agent Setting → Skills. {}",
         added.len(),
         skills.len() - added.len(),
         added.join(", ")

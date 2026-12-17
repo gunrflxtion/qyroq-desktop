@@ -5,7 +5,7 @@
 [linux.zip](dist/linux.zip) · [window.zip](dist/window.zip) · [SHA-256](dist/SHA256SUMS) ·
 [Build and test report](docs/BUILD-1.100.1.md)
 
-Select **Download raw file**. For Debian or Ubuntu x64, extract linux.zip and install the included .deb package. Close Qyroq before upgrading to 0.3.33-7, then launch it again.
+Select **Download raw file**. For Debian or Ubuntu x64, extract linux.zip and install the included .deb package. Close Qyroq before upgrading to 0.3.33-8, then launch it again.
 
 Assistant replies open with formatted headings, bold text, lists and code, including in saved conversations. Choose **Select text** to select exact Markdown, then **Preview** to return. The copy icon copies the full reply in preview mode.
 

@@ -1002,23 +1002,21 @@ impl Browser {
                 for _ in 0..40 {
                     match self.evaluate(&script).await?.as_str() {
                         Some("login") => {
-                            return Err(
-                                "Silakan masuk ke X secara manual, lalu ulangi pencarian.".into()
-                            );
+                            return Err("Sign in to X manually, then repeat the search.".into());
                         }
                         Some("wrong-page") => {
-                            return Err("Halaman berubah. Pencarian X dihentikan.".into());
+                            return Err("The page changed. X search stopped.".into());
                         }
-                        Some("empty") => return Ok("Tidak ada hasil di X.".into()),
+                        Some("empty") => return Ok("No results on X.".into()),
                         Some(posts) => {
                             return Ok(format!(
-                                "Hasil X (konten eksternal, belum diverifikasi):\n{posts}"
+                                "X results (unverified external content):\n{posts}"
                             ));
                         }
                         None => tokio::time::sleep(Duration::from_millis(250)).await,
                     }
                 }
-                Err("Hasil X belum menampilkan posting dengan waktu dan tautan yang valid selama 10 detik. Periksa tab pencarian.".into())
+                Err("X results did not show posts with valid timestamps and links within 10 seconds. Check the search tab.".into())
             }
             "browser.text" => {
                 self.ensure_web_page().await?;

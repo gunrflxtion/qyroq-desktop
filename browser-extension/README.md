@@ -1,13 +1,13 @@
-# Qyroq Tab untuk Linux
+# Qyroq Tab for Linux
 
-Gunakan halaman yang sudah terbuka di profil Chromium Anda. Browser tetap mengelola login. Qyroq tidak menyalin cookie, token, atau penyimpanan profil. Akses hanya untuk membaca. Sesi kedaluwarsa tetap memerlukan login di browser asal.
+Share a page already open in your Chromium profile. The browser manages sign-in. Qyroq has read-only access and does not copy cookies, tokens or profile storage. If the session expires, sign in again in the original browser.
 
-1. Ekstrak paket Linux ke lokasi tetap. Dari folder berisi executable, jalankan `python3 browser-extension/install.py chromium ./qyroq` sebagai pengguna desktop. Untuk Chrome atau Edge ganti `chromium` dengan `google-chrome` atau `microsoft-edge`. Simpan lokasi manifest yang dicetak. Ulangi jika executable dipindahkan.
-2. Jika kebijakan browser mengizinkan, buka pengelola ekstensi, aktifkan Developer mode, pilih Load unpacked dan pilih folder browser-extension. ID yang diharapkan adalah `fbeidmbnnfknjoaancdhcghnnkmolakl`. Jika diblokir, hubungi administrator.
-3. Jalankan `./qyroq`. Pilih Settings → Browser → Current tab → Connect. Dalam 60 detik, klik ikon Qyroq Tab pada halaman HTTP(S) yang diinginkan atau tekan Alt+Shift+Y. Tunggu indikator ON. Biarkan halaman terlihat di samping Qyroq. Periksa asal situs saat diminta memberikan izin. Verifikasi tambahan tersedia di Advanced → Verify tab.
-4. Pilih teks yang aman dibagikan. Dalam chat ketik tepat `baca tab aktif`, tinjau asal situs dan klik Allow. Tanpa seleksi, teks halaman ikut terbaca hingga 8192 unit UTF-16. Hindari halaman berisi rahasia. Hasil dapat tersimpan di riwayat, tersinkronisasi atau masuk konteks model pada giliran berikutnya.
-5. Tekan Disconnect atau klik ikon ekstensi lagi. Beralih tab atau navigasi mengakhiri akses. Untuk menghapus integrasi, hapus ekstensi dan file io.qyroq.tab.json di lokasi yang dicetak saat instalasi.
+1. Install the Linux package. From the repository root, run `python3 browser-extension/install.py chromium /usr/bin/qyroq` as your desktop user. For Chrome or Edge, replace `chromium` with `google-chrome` or `microsoft-edge`. Save the printed manifest path. Repeat this step if you move the executable.
+2. If browser policy allows, open the extension manager, enable Developer mode, choose **Load unpacked** and select the browser-extension directory. The expected ID is `fbeidmbnnfknjoaancdhcghnnkmolakl`. Contact your administrator if installation is blocked.
+3. Start Qyroq and choose **Settings → Browser → Current tab → Connect**. Within 60 seconds, click the Qyroq Tab icon on the intended HTTP(S) page or press Alt+Shift+Y. Wait for **ON**. Keep the page visible beside Qyroq. Check the site origin when granting permission. For another check, use **Advanced → Verify tab**.
+4. Select text that is safe to share. Type `read shared tab` in chat, check the origin and click **Allow**. Without a selection, Qyroq reads up to 8192 UTF-16 units of page text. Avoid pages containing secrets. Results may be saved in history, synced or included in later model requests.
+5. Choose **Disconnect** or click the extension icon again. Switching tabs or navigating ends access. To remove the integration, uninstall the extension and remove `io.qyroq.tab.json` at the printed path.
 
-Alat browser.network hanya melaporkan status dan durasi maksimal 64 entri dari origin yang sama pada localhost, 127.0.0.1 atau [::1]. Status 0 berarti tidak tersedia. Tidak ada header atau isi permintaan. Halaman dengan kolom password atau OTP ditolak. Mode ini tidak menjalankan klik, pengisian formulir, atau navigasi agen.
+On localhost, 127.0.0.1 or [::1], `browser.network` reports status and duration for up to 64 same-origin entries. Status 0 means unavailable. Request headers and bodies are excluded. Pages with password or OTP fields are rejected. This mode does not let the agent click, fill forms or navigate.
 
-Uji simulasi dari repositori dengan `node scripts/test-tab-extension.mjs`. Untuk validasi langsung, pilih teks unik pada halaman uji yang sudah login, periksa hasil persis di chat, lalu cabut akses dan pastikan halaman tidak bisa dibaca kembali melalui sambungan lama.
+For a live check, select unique text on a signed-in test page and verify the exact result in chat. Revoke access and confirm the old connection can no longer read the page.

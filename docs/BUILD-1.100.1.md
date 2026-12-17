@@ -2,6 +2,12 @@
 
 Both packages use the optimized release profile and locked dependencies. Check the downloads against [SHA256SUMS](../dist/SHA256SUMS). The Windows package remains an unsigned preview.
 
+## Linux 0.3.33-8 · English interface
+
+The extracted Linux executable passed an X11 test with a session named Agent 10 and 23 synthetic messages. Deletion left the center blank. The list stayed empty after restart. New Agent created Agent 1. The executable contains no Indonesian deletion notice. Browser notices, task status and error messages now use English. Existing chat history and input language support are unchanged.
+
+Executable SHA-256 `0e2050605503081007c423edfa919f664a2d7b4842a12f209528b064994d8dac`. Formatting and Clippy passed. Workspace tests passed with 142 successes and three ignored. Offline audit reported ten warnings. The dependency license check failed. Windows is unchanged.
+
 ## Linux 0.3.33-7 · Agent numbering
 
 New Agent reuses the lowest available number with a fresh session ID. Deleting the last agent leaves a blank panel without a notification. The packaged X11 test repeated deletion and recreation twice each for Agent 1, Agent 2 and Agent 3. The UI regression test also covered a gap between Agent 1 and Agent 3.

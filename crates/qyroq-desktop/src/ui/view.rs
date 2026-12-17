@@ -706,25 +706,19 @@ impl App {
             && !self.status.starts_with("Connected")
             && !self.bubbles.last().is_some_and(|b| {
                 b.role == "assistant"
-                    && (b.raw.starts_with("Tugas berhenti.")
-                        || b.raw.starts_with("Tindakan ditolak."))
+                    && (b.raw.starts_with("Task stopped.") || b.raw.starts_with("Action denied."))
                     && !self.status.is_empty()
                     && (b.raw.contains(self.status.as_str())
-                        || (b.raw.starts_with("Tindakan ditolak.")
+                        || (b.raw.starts_with("Action denied.")
                             && self.status.contains("Action denied")))
             })
         {
-            let mut notice =
-                column![
-                    text(&self.status)
-                        .size(12)
-                        .color(if self.status.ends_with(" dihapus.") {
-                            t.secondary
-                        } else {
-                            Color::from_rgb8(248, 81, 73)
-                        })
-                ]
-                .spacing(8);
+            let mut notice = column![
+                text(&self.status)
+                    .size(12)
+                    .color(Color::from_rgb8(248, 81, 73))
+            ]
+            .spacing(8);
             if self.can_resume {
                 notice = notice.push(
                     button("Resume task")

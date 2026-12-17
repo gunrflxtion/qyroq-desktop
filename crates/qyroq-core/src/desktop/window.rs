@@ -379,14 +379,14 @@ pub(super) async fn calculate(expression: &str) -> Result<String> {
             let words = data["words_xy_text"].as_array().ok_or("Missing OCR")?;
             if !has_equation(words, &expr, result) {
                 return Err(
-                    "Input sudah dilakukan. Persamaan tidak terverifikasi. Jangan ulangi input."
+                    "Input sent. The equation could not be verified. Do not repeat the input."
                         .into(),
                 );
             }
-            return Ok(format!("Kalkulator menampilkan {expr} = {result}."));
+            return Ok(format!("Calculator shows {expr} = {result}."));
         }
     }
-    Err("Tidak menemukan satu jendela kalkulator X11 yang didukung.".into())
+    Err("Could not identify a single supported X11 calculator window.".into())
 }
 
 fn has_equation(words: &[Value], expr: &str, result: i64) -> bool {

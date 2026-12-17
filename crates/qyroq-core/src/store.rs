@@ -360,10 +360,10 @@ impl Store {
             WHERE id=? AND state='running'",params![if cancelled {"cancelled"} else {"failed"},detail,run])?;
         if changed == 1 && !cancelled {
             let message = if detail.contains("Action denied") {
-                "Tindakan ditolak. Tugas dihentikan.".to_owned()
+                "Action denied. Task stopped.".to_owned()
             } else {
                 format!(
-                    "Tugas berhenti. {}\n\nPeriksa hasil terakhir sebelum mencoba lagi.",
+                    "Task stopped. {}\n\nCheck the last result before retrying.",
                     detail.chars().take(512).collect::<String>()
                 )
             };

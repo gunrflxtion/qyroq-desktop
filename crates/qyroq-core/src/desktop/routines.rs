@@ -105,12 +105,14 @@ impl Desktop {
             }
         }
         let [(id, t)] = fields.as_slice() else {
-            return Err("Buka Saved Messages di Telegram Desktop dan fokuskan kolom pesan kosong. Tidak ada pesan dikirim.".into());
+            return Err("Open Saved Messages in Telegram Desktop and focus the empty message field. No message was sent.".into());
         };
         let input = proxy(&bus, &t.object, TEXT).await?;
         let count: i32 = input.get_property("CharacterCount").await?;
         if count != 0 {
-            return Err("Kolom Telegram berisi draf. Tidak ditimpa.".into());
+            return Err(
+                "The Telegram message field contains a draft. It was left unchanged.".into(),
+            );
         }
         self.saved_id = Some(*id);
         Ok(
@@ -151,10 +153,10 @@ impl Desktop {
             tokio::time::sleep(Duration::from_millis(200)).await;
             let n: i32 = input.get_property("CharacterCount").await?;
             if n == 0 {
-                return Ok("Enter dikirim ke Saved Messages dan kolom pesan sudah kosong. Status pengiriman server belum terkonfirmasi.".into());
+                return Ok("Enter was pressed in Saved Messages and the message field is empty. Server delivery is unconfirmed.".into());
             }
         }
-        Err("Enter sudah ditekan sekali. Periksa Telegram sebelum mencoba lagi.".into())
+        Err("Enter was already pressed. Check Telegram before retrying.".into())
     }
 }
 

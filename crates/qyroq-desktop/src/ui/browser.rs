@@ -214,7 +214,7 @@ impl App {
         use crate::icons::{self, Icon};
         let nav = |icon: Icon, index: Option<usize>, reason| {
             let action = if !ready {
-                Action::Notice("Tunggu proses aktif selesai.")
+                Action::Notice("Wait for the current operation to finish.")
             } else if let Some(i) = index.filter(|i| *i < web.history.len()) {
                 Action::History(i)
             } else {
@@ -225,20 +225,12 @@ impl App {
                 .on_press(Message::Browser(action))
         };
         let bar = row![
-            nav(
-                Icon::NavBack,
-                web.index.checked_sub(1),
-                "Tidak ada halaman sebelumnya."
-            ),
-            nav(
-                Icon::NavForward,
-                Some(web.index + 1),
-                "Tidak ada halaman berikutnya."
-            ),
+            nav(Icon::NavBack, web.index.checked_sub(1), "No previous page."),
+            nav(Icon::NavForward, Some(web.index + 1), "No next page."),
             nav(
                 Icon::Reload,
                 (!web.agent).then_some(web.index),
-                "Buka halaman terlebih dahulu."
+                "Open a page first."
             ),
             container(
                 row![
@@ -701,7 +693,7 @@ impl App {
                         self.save_browser(BrowserSession::Shared(key));
                         if self.browser_session == BrowserSession::Shared(key) {
                             self.browser_status =
-                                format!("Paired {label}. Type “baca tab aktif” in chat.");
+                                format!("Paired {label}. Type “read shared tab” in chat.");
                         } else {
                             qyroq_core::shared_tab::revoke(key)
                         }
@@ -855,7 +847,7 @@ impl App {
             Action::CopyAddress => {
                 self.web.address_menu = false;
                 if self.web.address.is_empty() {
-                    self.web.notice = Some("Alamat masih kosong.");
+                    self.web.notice = Some("The address is empty.");
                 } else {
                     return iced::clipboard::write(self.web.address.clone());
                 }
@@ -871,7 +863,7 @@ impl App {
                     if let Some(value) = value.filter(|v| v.len() <= 4096 && !v.trim().is_empty()) {
                         return self.update_browser(Action::Address(value.trim().to_owned()));
                     }
-                    self.web.notice = Some("Clipboard kosong atau alamat terlalu panjang.");
+                    self.web.notice = Some("The clipboard is empty or the address is too long.");
                 }
             }
             Action::Address(value) => {
@@ -884,10 +876,12 @@ impl App {
             Action::Go => {
                 let input = self.web.address.trim();
                 if !available {
-                    return self.update_browser(Action::Notice("Tunggu proses aktif selesai."));
+                    return self.update_browser(Action::Notice(
+                        "Wait for the current operation to finish.",
+                    ));
                 }
                 if input.is_empty() {
-                    self.web.notice = Some("Masukkan alamat situs.");
+                    self.web.notice = Some("Enter a web address.");
                     return Task::none();
                 }
                 let url = if input.contains("://") {
@@ -905,7 +899,7 @@ impl App {
                     .filter(|_| !self.web.agent)
                 else {
                     return self
-                        .update_browser(Action::Notice("Buka halaman sebelum menyimpan markah."));
+                        .update_browser(Action::Notice("Open a page before adding a bookmark."));
                 };
                 let mut bookmarks = self.web.bookmarks.clone();
                 let removed = bookmarks.contains(url);
@@ -914,7 +908,7 @@ impl App {
                 } else if bookmarks.len() < 32 {
                     bookmarks.push(url.clone());
                 } else {
-                    return self.update_browser(Action::Notice("Daftar markah penuh."));
+                    return self.update_browser(Action::Notice("The bookmark list is full."));
                 }
                 if let Ok(value) = serde_json::to_string(&bookmarks)
                     && self
@@ -924,12 +918,12 @@ impl App {
                 {
                     self.web.bookmarks = bookmarks;
                     self.web.notice = Some(if removed {
-                        "Markah dihapus."
+                        "Bookmark removed."
                     } else {
-                        "Markah tersimpan."
+                        "Bookmark saved."
                     });
                 } else {
-                    self.web.notice = Some("Markah gagal disimpan.");
+                    self.web.notice = Some("Could not save the bookmark.");
                 }
             }
             Action::History(i) => {

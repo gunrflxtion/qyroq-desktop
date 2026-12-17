@@ -1060,7 +1060,7 @@ pub async fn run(
     }
     result.and_then(|mut reply| {
         if crate::dsml::detected(&reply.content) {
-            return Err("Respons model berisi perintah yang tidak dapat diverifikasi.".into());
+            return Err("The model response contains a command that could not be verified.".into());
         }
         let text = reply.content.trim();
         if text.len() <= 180
@@ -1413,7 +1413,7 @@ async fn execute(
             return Err("X search requires browser access and two available steps.".into());
         }
         let _ = events.send(Event::Progress(
-            "X · 1/3 Buka pencarian → 2/3 Baca hasil → 3/3 Verifikasi tautan dan waktu".into(),
+            "X · 1/3 Open search → 2/3 Read results → 3/3 Verify links and timestamps".into(),
         ));
         let plan_id=context.store.action_begin(run,"agent.plan",&serde_json::json!({"phases":["browser.navigate","browser.text","verify X search URL, time and post links"],"fallback":["requested browser with approval","retry read once","report unverified result"]}))?;
         context
@@ -1433,7 +1433,7 @@ async fn execute(
             )
         {
             let _ = events.send(Event::Progress(format!(
-                "Pencarian privat gagal. Meminta akses ke {}.",
+                "Private search failed. Requesting access to {}.",
                 requested.label()
             )));
             if let Some(mut browser) = context.browser.take() {
@@ -1446,28 +1446,28 @@ async fn execute(
         }
         if let Some(reason) = opened.strip_prefix("TOOL FAILED:") {
             return Err(format!(
-                "Pencarian X gagal di {}. {reason}",
+                "X search failed in {}. {reason}",
                 context.browser_session.label()
             )
             .into());
         }
-        let _ = events.send(Event::Progress("X · 2/3 Membaca hasil pencarian".into()));
+        let _ = events.send(Event::Progress("X · 2/3 Reading search results".into()));
         if context.browser_fallback {
-            return Err("Browser sementara aktif. Sesi X tidak tersedia.".into());
+            return Err("The temporary browser is active. No X session is available.".into());
         }
         let read = Call {
             name: "browser.text".into(),
             arguments: serde_json::json!({"x_search":url}),
         };
         let mut content = perform(context, &read, options.allow_reads, false, events).await?;
-        if content.starts_with("TOOL FAILED: Hasil X belum") && options.max_steps >= 4 {
+        if content.starts_with("TOOL FAILED: X results did not") && options.max_steps >= 4 {
             let _ = events.send(Event::Progress(
-                "X · Menunggu hasil di tab yang sama".into(),
+                "X · Waiting for results in the same tab".into(),
             ));
             content = perform(context, &read, options.allow_reads, false, events).await?;
         }
-        let _ = events.send(Event::Progress("X · 3/3 Memeriksa hasil".into()));
-        if !content.starts_with("Hasil X (") && content != "Tidak ada hasil di X." {
+        let _ = events.send(Event::Progress("X · 3/3 Checking results".into()));
+        if !content.starts_with("X results (") && content != "No results on X." {
             return Err(format!(
                 "{}: {}",
                 context.browser_session.label(),
@@ -1855,9 +1855,7 @@ async fn execute(
             .any(|s| lower.contains(s))
         {
             if nudged || step + 1 == options.max_steps {
-                return Err(
-                    "Model tidak menjalankan tindakan. Tidak ada hasil yang terverifikasi.".into(),
-                );
+                return Err("The model took no action. No result was verified.".into());
             }
             nudged = true;
             messages.push(Message{role:"user".into(),content:"No action was attempted. Check the available tool catalog and use only authorized capabilities for this task.".into()});
@@ -1874,7 +1872,10 @@ async fn execute(
             };
         if interactive_desktop && printed_call {
             if format_retries >= 2 || step + 1 == options.max_steps {
-                return Err("Format tindakan model tidak valid. Tindakan dari respons tersebut tidak dijalankan.".into());
+                return Err(
+                    "Invalid model action format. No actions from this response were executed."
+                        .into(),
+                );
             }
             format_retries += 1;
             messages.push(Message {
@@ -1889,7 +1890,10 @@ async fn execute(
             && !matches!(parsed, Ok(Decision::Done { success: false, .. }))
         {
             if step >= 3 {
-                return Err("Agent tidak menghasilkan rencana yang dapat diverifikasi. Tidak ada tindakan baru dijalankan.".into());
+                return Err(
+                    "The agent could not produce a verifiable plan. No new actions were taken."
+                        .into(),
+                );
             }
             messages.push(Message{role:"user".into(),content:"Register agent.plan with observable checks first. No action from that reply ran.".into()});
             continue;
@@ -2284,10 +2288,7 @@ async fn execute(
                     && tool_calls < options.max_steps
                 {
                     tool_calls += 1;
-                    let _ = events.send(Event::Progress(format!(
-                        "Mengulang pembacaan {}",
-                        call.name
-                    )));
+                    let _ = events.send(Event::Progress(format!("Retrying read of {}", call.name)));
                     output = perform(context, &call, options.allow_reads, false, events).await?;
                 }
                 if interactive_desktop && let Some(app) = context.desktop.refresh_app.take() {
