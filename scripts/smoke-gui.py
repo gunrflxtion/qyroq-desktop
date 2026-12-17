@@ -95,16 +95,17 @@ try:
             settings()
             desktop.click(90, 216)
             time.sleep(.12)
-            field(470, 357, url)
-            field(470, 435, model)
-            desktop.click(800, 435)
-            desktop.click(699, 483)
+            field(470, 390, url)
+            field(470, 468, model)
+            desktop.click(800, 468)
+            desktop.click(699, 516)
             wait_for(lambda: sql("SELECT value FROM settings WHERE key='native:openai:model'") == [(model,)])
             desktop.click(80, 67)
             time.sleep(.12)
 
         def submit(prompt):
             before = sql('SELECT count(*) FROM runs')[0][0]
+            time.sleep(.3)
             desktop.click(500, 751)
             desktop.type(prompt)
             desktop.key('ctrl+Return')
@@ -128,17 +129,17 @@ try:
         wait_for(lambda: sql("SELECT value FROM settings WHERE key='theme'") == [('"System"',)])
         desktop.capture(ROOT / 'output/native-appearance.png')
         desktop.click(90, 216)
-        field(470, 357, url)
-        desktop.click(330, 483)
+        field(470, 390, url)
+        desktop.click(330, 516)
         wait_for(lambda: requests and requests[-1][1] is None)
         wait_for(lambda: desktop.process.poll() is None)
         assert requests[-1][0] == '/v1/models'
         assert requests[-1][2] == 'Bearer qyroq-local-test-key'
         time.sleep(.15)
         desktop.capture(ROOT / 'output/native-providers.png')
-        field(470, 435, 'mock-native')
-        desktop.click(800, 435)
-        desktop.click(700, 483)
+        field(470, 468, 'mock-native')
+        desktop.click(800, 468)
+        desktop.click(700, 516)
         wait_for(lambda: sql("SELECT value FROM settings WHERE key='native:openai:model'") == [('mock-native',)])
         desktop.click(80, 67)
         time.sleep(.12)
@@ -151,13 +152,16 @@ try:
         submit('Test native agent response')
         wait_for(completed)
         assert requests[-1][1]['reasoning_effort'] == 'max'
-        assert requests[-1][1]['max_tokens'] == 8192
+        assert requests[-1][1]['max_tokens'] == 16384
         desktop.capture(ROOT / 'output/reference-chat.png')
         desktop.click(880, 802)
         time.sleep(.1)
         desktop.click(790, 604)
         wait_for(lambda: sql("SELECT value FROM settings WHERE key='native:openai:model'") == [('mock-agent',)])
         submit('Write a file outside the project and verify it')
+        desktop.approve_action()
+        wait_for(lambda: sql("SELECT count(*) FROM actions WHERE state='completed'") == [(1,)])
+        desktop.approve_action()
         wait_for(completed, timeout=20)
         assert outside.read_text() == 'native full access'
         assert sql("SELECT count(*) FROM actions WHERE state='completed'") == [(2,)]

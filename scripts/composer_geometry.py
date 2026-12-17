@@ -27,8 +27,8 @@ def measure(path):
         if w > 70 and 22 <= h <= 26:
             controls.append((left, top, w, h))
     controls.sort()
-    assert len(controls) == 3, controls
-    assert [(w,h) for _,_,w,h in controls] == [(90,24),(110,24),(110,24)], controls
-    assert controls[2][0] - controls[1][0] - controls[1][2] > 50, controls
+    assert len(controls) == 4, controls
+    assert [(w,h) for _,_,w,h in controls] == [(90,24),(90,24),(110,24),(110,24)], controls
+    assert controls[3][0] - controls[2][0] - controls[2][2] > 50, controls
     assert len({y for _, y, _, _ in controls}) == 1, controls
     return controls

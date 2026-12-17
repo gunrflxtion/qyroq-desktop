@@ -412,7 +412,7 @@ impl App {
         let top = row![
             Space::new().width(Length::Fill),
             (self.chat_scroll > 1.).then(|| widget::tooltip(
-                icon_button(Icon::ArrowDown, Message::LatestMessage),
+                icon_button(Icon::ArrowDown, Message::ScrollToLatest),
                 "Jump to latest message",
                 widget::tooltip::Position::Bottom,
             )),

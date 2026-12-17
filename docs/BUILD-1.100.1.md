@@ -1,0 +1,32 @@
+# Qyroq 0.3.33 verification with Rust 1.100.1
+
+Both packages use the optimized release profile and locked dependencies. Check the downloads against [SHA256SUMS](../dist/SHA256SUMS). The Windows package remains an unsigned preview.
+
+## Linux x86-64
+
+The workspace passed formatting, Clippy with warnings denied, and 78 tests. The systemd timer test requires a running user manager and was skipped. The GUI test used the executable extracted from the Debian package on Xvfb with Mesa and a local mock provider. It exercised settings, model selection, approvals, file writing and verification, panel changes, session restore and cancellation. This does not verify live accounts or cloud quotas.
+
+## Windows x86-64
+
+Cross-compiled for x86_64-pc-windows-gnu. The release executable rendered a desktop window under Wine 10. The Windows-specific suite passed eight tests. The separate Notepad launch and three attachment tests passed. Windows Calculator was unavailable. Formatting and core Clippy passed. Testing on real Windows 10 and 11 is pending.
+
+The broader integration suite ran 39 tests under Wine. 27 passed and 12 failed. Restricted commands require a Windows sandbox. Other failures involved missing tools, workflow behavior and Windows handles. Keep restricted execution blocked until an isolation backend is verified. Browser, Git, LSP and PDF workflows need testing on actual Windows. The earlier full workspace run also had failures outside the integration suite and was not repeated in full after dependency updates.
+
+### Failing integration tests
+
+- `autonomous_agent_executes_reviewed_tools_and_records_usage`
+- `concurrent_workflow_is_locked_and_cancelled_action_requires_review`
+- `empty_replies_after_pdf_retry_only_inference`
+- `git_status_diff_and_log_work_inside_read_only_sandbox`
+- `hybrid_terminal_never_replays_a_cloud_failure_locally`
+- `last_step_report_can_be_summarized_but_cannot_grant_an_extra_action`
+- `mcp_and_lsp_use_real_framing_and_handshake`
+- `memory_scope_workflow_order_and_execution`
+- `native_access_modes_enforce_read_only_and_ask_before_edit`
+- `report_is_readable_and_does_not_overwrite`
+- `sandbox_blocks_external_files_and_network_and_bounds_output`
+- `sandbox_cancellation_reaps_the_managed_process_tree`
+
+## Dependency checks
+
+Both lockfiles passed cargo audit with ten warnings each, including unmaintained dependencies and an lru advisory. cargo deny passed advisories, bans and sources. The license check failed under the default configuration. Review dependency licenses before distribution. No license exceptions were added.

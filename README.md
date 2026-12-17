@@ -2,7 +2,8 @@
 
 ## Downloads
 
-[linux.zip](dist/linux.zip) · [window.zip](dist/window.zip) · [SHA-256](dist/SHA256SUMS)
+[linux.zip](dist/linux.zip) · [window.zip](dist/window.zip) · [SHA-256](dist/SHA256SUMS) ·
+[Build and test report](docs/BUILD-1.100.1.md)
 
 Select **Download raw file**. For Debian or Ubuntu x64, extract linux.zip and install the included .deb package.
 

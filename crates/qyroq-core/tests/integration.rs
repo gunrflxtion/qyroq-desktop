@@ -412,21 +412,38 @@ async fn sandbox_cancellation_reaps_the_managed_process_tree() {
     .unwrap();
     let process = sandbox::spawn(command).unwrap();
     let root = process.child.id().unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let mut pids = vec![root];
-    let mut index = 0;
-    while index < pids.len() && pids.len() < 32 {
-        let pid = pids[index];
-        if let Ok(children) = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")) {
-            pids.extend(
-                children
-                    .split_whitespace()
-                    .filter_map(|n| n.parse::<u32>().ok()),
-            );
+    let pids = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            // Some Linux environments expose PPid but omit task/*/children.
+            let parents: Vec<(u32, u32)> = fs::read_dir("/proc")
+                .unwrap()
+                .flatten()
+                .filter_map(|entry| {
+                    let pid = entry.file_name().to_str()?.parse().ok()?;
+                    let status = fs::read_to_string(entry.path().join("status")).ok()?;
+                    let parent = status.lines().find_map(|line| line.strip_prefix("PPid:"))?;
+                    Some((pid, parent.trim().parse().ok()?))
+                })
+                .collect();
+            let mut pids = vec![root];
+            let mut index = 0;
+            while index < pids.len() && pids.len() < 32 {
+                let pid = pids[index];
+                pids.extend(
+                    parents
+                        .iter()
+                        .filter_map(|&(child, parent)| (parent == pid).then_some(child)),
+                );
+                index += 1;
+            }
+            if pids.len() >= 3 {
+                break pids;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        index += 1;
-    }
-    assert!(pids.len() >= 3, "{pids:?}");
+    })
+    .await
+    .expect("Sandbox fixture did not start its process tree");
     drop(process);
     for _ in 0..200 {
         if pids.iter().all(|pid| {

@@ -16,7 +16,7 @@ tokio = { version = "1", features = ["rt", "time", "net", "sync", "macros", "pro
 arboard = { version = "3.7", default-features = false }
 libc = "0.2"
 sha2 = "0.10"
-rusqlite = "0.38"
+rusqlite = "0.41"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "form"] }
 
 [profile.release]

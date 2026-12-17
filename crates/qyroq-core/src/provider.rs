@@ -254,7 +254,9 @@ async fn transport(
         content: system.clone(),
     }];
     context.extend(messages);
-    if let Some(rt) = red_team {
+    if let Some(rt) = red_team
+        && config.provider != Provider::Ollama
+    {
         rt.apply_prefill(&mut context);
     }
     let ollama = config.provider == Provider::Ollama;
@@ -744,7 +746,7 @@ fn parse_reply(value: &Value, ollama: bool) -> Result<Reply> {
     }
     .and_then(Value::as_u64);
     Ok(Reply {
-        content: content.into(),
+        content,
         input_tokens: input.unwrap_or(0).min(u32::MAX as u64) as u32,
         output_tokens: output.unwrap_or(0).min(u32::MAX as u64) as u32,
         metered: input.is_some() && output.is_some(),

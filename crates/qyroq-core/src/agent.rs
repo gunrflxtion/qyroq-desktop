@@ -545,14 +545,14 @@ pub async fn perform(
         {
             context.task_approvals.push(TaskApproval::BrowseTask);
         }
-        if decision != Approval::Deny {
-            if let Some(key) = remember_key {
-                if decision == Approval::Always {
-                    context.store.set_setting(&key, "allow")?;
-                }
-                if call.name != "terminal.run" || decision == Approval::Always {
-                    context.allowed_calls.insert(key);
-                }
+        if decision != Approval::Deny
+            && let Some(key) = remember_key
+        {
+            if decision == Approval::Always {
+                context.store.set_setting(&key, "allow")?;
+            }
+            if call.name != "terminal.run" || decision == Approval::Always {
+                context.allowed_calls.insert(key);
             }
         }
         if decision != Approval::Deny

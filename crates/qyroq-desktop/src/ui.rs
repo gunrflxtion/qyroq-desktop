@@ -149,7 +149,7 @@ pub enum ProviderField {
 pub enum Message {
     Route(Route),
     ChatScrolled(i64, f32),
-    LatestMessage,
+    ScrollToLatest,
     Browser(browser::Action),
     Left,
     Right,

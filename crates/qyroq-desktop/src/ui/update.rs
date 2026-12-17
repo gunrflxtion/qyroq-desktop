@@ -41,7 +41,7 @@ impl App {
             {
                 self.chat_scroll = offset;
             }
-            Message::LatestMessage => {
+            Message::ScrollToLatest => {
                 self.chat_scroll = 0.;
                 return self.restore_chat_scroll();
             }
