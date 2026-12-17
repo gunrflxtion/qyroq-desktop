@@ -1941,9 +1941,12 @@ fn desktop_budgets_follow_task_complexity() {
     use qyroq_core::hybrid::{TaskLevel, classify, desktop_level};
     let level = |goal: &str| desktop_level(goal, classify(goal, 0, 0), false);
     assert_eq!(level("buka Telegram").limits().0, 3);
+    // BUG-15: opening the calculator AND typing is two jobs, so it is no
+    // longer forced to Low (3 steps). A single calculation with no second
+    // part stays Low (see hybrid::tests).
     assert_eq!(
         level("buka aplikasi kalkulator dan ketik 1+1"),
-        TaskLevel::Low
+        TaskLevel::Medium
     );
     assert_eq!(
         level("tambahkan scrypt baru,translate bahasa indonesia ke inggris"),
