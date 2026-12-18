@@ -2,6 +2,16 @@
 
 Both packages use the optimized release profile and locked dependencies. Check the downloads against [SHA256SUMS](../dist/SHA256SUMS). The Windows package remains an unsigned preview.
 
+## Linux 0.3.33-11 · Direct chat selection
+
+The release executable matched the binary inside the Debian package. In Xvfb the restored reply supported direct selection of a filename, bold text and multiple lines. The clipboard contained visible text. With no selection, the copy icon preserved the original Markdown.
+
+Five conversational messages, including “Makasih ya”, completed without tool actions. “Makasih ya, buka Telegram” requested task authorization. Image-only chat used a simulated provider. The local Chromium test passed after the startup fix, including drag, scroll, click and history navigation. An isolated desktop fixture verified launch, restart and search. No real message was sent.
+
+Rust workspace tests passed with 152 successes, zero failures and three ignored tests. Formatting and Clippy passed. The offline advisory scan reported ten warnings. The license check failed. The coordinated MCP scenario stopped at the authorization check for mcp.list. No permissions were expanded. Live model tone remains unverified.
+
+Executable SHA-256 `6afde044de77d240230e79ec62d6130d88b7083a4584e298c77451df4dfafaac`.
+
 ## Linux 0.3.33-10 · Coordinated tasks
 
 The Linux GUI test ran the executable extracted from linux.zip with a simulated model. It exercised a single startup approval, workspace file creation, a sandboxed terminal check, verification and cancellation. The workspace suite passed 151 tests with no failures and three ignored. Formatting and Clippy passed. Offline audit returned ten warnings. The dependency license check failed. No live provider was tested. Windows is unchanged.

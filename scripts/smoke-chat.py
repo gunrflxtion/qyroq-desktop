@@ -37,9 +37,9 @@ def seed(path):
 def verify(path):
     image = subprocess.check_output(["convert", str(path), "-resize", "200%", "-negate", "png:-"])
     result = subprocess.check_output(["tesseract", "stdin", "stdout", "--psm", "11"], input=image).decode()
-    for expected in ("Downloads", "window.zip", "Screenshot", "Select text"):
+    for expected in ("Downloads", "window.zip", "Screenshot"):
         assert expected.lower().replace(" ", "") in result.lower().replace(" ", ""), result
-    assert "**" not in result, result
+    assert "Select text" not in result and "**" not in result, result
 
 
 if __name__ == "__main__":
@@ -54,4 +54,13 @@ if __name__ == "__main__":
         time.sleep(1)
         desktop.capture(output)
         verify(output)
-        print("PASS restored Markdown report")
+        # Drag over the filename in the formatted reply, without a mode switch.
+        desktop.xdo("mousemove", "--window", desktop.window, "272", "264",
+                    "mousedown", "1", "sleep", "0.1", "mousemove", "--window",
+                    desktop.window, "345", "264", "sleep", "0.2", "mouseup", "1")
+        desktop.key("ctrl+c")
+        time.sleep(.25)
+        copied = subprocess.check_output(["xclip", "-selection", "clipboard", "-o"],
+                                         env=desktop.env, timeout=3, text=True)
+        assert copied == "window.zip", repr(copied)
+        print("PASS formatted report and direct selection")

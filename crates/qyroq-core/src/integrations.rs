@@ -714,20 +714,41 @@ impl Browser {
             .timeout(Duration::from_secs(5))
             .no_proxy()
             .build()?;
-        let pages: Value = client
-            .get(format!("http://127.0.0.1:{port}/json/list"))
-            .send()
-            .await?
-            .json()
-            .await?;
-        let ws = pages
-            .as_array()
-            .and_then(|a| a.iter().find(|p| p["type"] == "page"))
-            .and_then(|p| p["webSocketDebuggerUrl"].as_str())
-            .ok_or("No browser target is available")?;
-        let mut browser = Self::connect(ws, BrowserProtocol::Chrome { session: None }).await?;
+        // DevToolsActivePort can appear before Chromium registers its first
+        // page. Poll discovery only, never replay a navigation or a click.
+        let ws = tokio::time::timeout(Duration::from_secs(5), async {
+            let endpoint = format!("http://127.0.0.1:{port}/json/list");
+            loop {
+                let response = match client.get(&endpoint).send().await {
+                    Ok(response) => response.error_for_status()?,
+                    Err(e) if e.is_connect() => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                let pages: Value = response.json().await?;
+                if let Some(ws) = pages
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|page| page["type"] == "page")
+                    .find_map(|page| {
+                        page["webSocketDebuggerUrl"]
+                            .as_str()
+                            .filter(|url| !url.is_empty())
+                    })
+                {
+                    return Ok(ws.to_owned());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .map_err(|_| "Chrome did not expose a page within five seconds.")??;
+        let mut browser = Self::connect(&ws, BrowserProtocol::Chrome { session: None }).await?;
         if !persistent {
-            browser.preview_endpoint = Some(ws.to_owned());
+            browser.preview_endpoint = Some(ws);
         }
         browser._temporary = Some((process, profile, guard));
         browser.launcher = Some(launcher);

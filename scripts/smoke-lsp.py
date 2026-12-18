@@ -17,16 +17,22 @@ class Provider(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         messages = request["messages"]
-        assert all(tool in messages[0]["content"] for tool in TOOLS)
-        count = sum(message["content"].startswith("TOOL RESULT") for message in messages)
-        if count < len(TOOLS):
-            answer = {"kind": "tool", "name": TOOLS[count], "arguments": {
-                "path": "fixture.rs", "line": 0, "character": 3,
-            }}
-        else:
-            result = messages[-1]["content"]
-            assert "fixture diagnostic" in result, result
+        prompt = messages[0]["content"]
+        if prompt.startswith("Goal & Task Planner"):
+            answer = {"steps": [{"role": "system", "task": "Perform the requested lsp operation", "acceptance": "LSP works"}]}
+        elif prompt.startswith("Quality verifier"):
             answer = {"kind": "done", "summary": "LSP works", "success": True}
+        else:
+            assert all(tool in messages[0]["content"] for tool in TOOLS)
+            count = sum(message["content"].startswith("TOOL RESULT") for message in messages)
+            if count < len(TOOLS):
+                answer = {"kind": "tool", "name": TOOLS[count], "arguments": {
+                    "path": "fixture.rs", "line": 0, "character": 3,
+                }}
+            else:
+                result = messages[-1]["content"]
+                assert "fixture diagnostic" in result, result
+                answer = {"kind": "done", "summary": "LSP works", "success": True}
         body = json.dumps({
             "choices": [{"message": {"content": json.dumps(answer)}}],
             "usage": {"prompt_tokens": 40, "completion_tokens": 12},
@@ -126,8 +132,10 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
             app.click(500, 747)
             app.type("Check definition, completion and diagnostics")
             app.key("Return")
+            wait_for(lambda: sql("SELECT state FROM actions WHERE tool='task.start'") == [("pending",)])
+            app.approve_action()
             wait_for(lambda: sql("SELECT state FROM runs") == [("completed",)])
-            states = sql("SELECT tool,state,output FROM actions ORDER BY id")
+            states = sql("SELECT tool,state,output FROM actions WHERE tool NOT IN ('task.start','agent.plan') ORDER BY id")
             assert [state[:2] for state in states] == [(tool, "completed") for tool in TOOLS], states
             assert "fixture.rs" in states[0][2] and "fixture completion" in states[1][2], states
             assert sql("SELECT content FROM messages WHERE role='assistant'") == [("LSP works",)]

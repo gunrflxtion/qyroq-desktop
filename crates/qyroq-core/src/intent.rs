@@ -23,12 +23,49 @@ pub fn chat_only(prompt: &str) -> bool {
         .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
         .collect();
+    if matches!(words.as_slice(), ["hello" | "hi" | "hey", "again"]) {
+        return true;
+    }
     let mut rest = words.as_slice();
     while matches!(
         rest.first(),
         Some(&("halo" | "hallo" | "hello" | "hey" | "hai" | "hi" | "qyroq" | "kak" | "bro"))
     ) {
         rest = &rest[1..];
+    }
+    // Consume only complete acknowledgements. A following command must still
+    // pass through task authorization, even when preceded by thanks.
+    let mut greeting = rest;
+    while let [
+        before @ ..,
+        "ya" | "yah" | "deh" | "dong" | "kak" | "bro" | "bang" | "qyroq",
+    ] = greeting
+    {
+        greeting = before;
+    }
+    if matches!(
+        greeting,
+        ["makasih"
+            | "makasi"
+            | "terimakasih"
+            | "thanks"
+            | "thankyou"
+            | "oke"
+            | "ok"
+            | "siap"
+            | "sip"
+            | "mantap"]
+            | ["terima", "kasih"]
+            | ["thank", "you"]
+            | ["makasih" | "terimakasih", "banyak"]
+            | ["terima", "kasih", "banyak"]
+            | ["iya", "makasih" | "siap"]
+            | ["sama", "sama"]
+            | ["gimana" | "bagaimana", "kabar" | "kabarnya"]
+            | ["apa", "kabar"]
+            | ["siapa", "saya"]
+    ) {
+        return true;
     }
     let text = rest.join(" ");
     if !words.is_empty()
@@ -110,6 +147,9 @@ pub fn chat_only(prompt: &str) -> bool {
     }
     [
         "siapa saya ",
+        "kenapa ",
+        "mengapa ",
+        "why ",
         "apa itu ",
         "apa arti ",
         "apa bedanya ",
@@ -166,6 +206,10 @@ fn routes_by_intent() {
         assert!(!chat_only(t));
     }
     for prompt in [
+        "Hello again",
+        "Makasih ya!",
+        "oke, terima kasih banyak ya kak",
+        "Kenapa layar saya kosong?",
         "ok siap",
         "iya saya udah tau",
         "siapa saya,warna dan makan kesukaan saya apa",
@@ -180,6 +224,9 @@ fn routes_by_intent() {
         assert!(chat_only(prompt), "{prompt}");
     }
     for prompt in [
+        "Makasih ya, buka Telegram",
+        "Makasih ya <attached-file id=1>",
+        "Kenapa error? Tolong cek",
         "Halo, buka Telegram",
         "buatkan PDF",
         "Apa itu BTC lalu buat PDF",

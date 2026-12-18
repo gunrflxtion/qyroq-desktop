@@ -593,26 +593,14 @@ impl App {
                         );
                     }
                 }
-                if let Some(content) = &bubble.formatted
-                    && !bubble.selecting
-                {
-                    card = card.push(
-                        markdown::view(
-                            content.items(),
-                            markdown::Settings::with_text_size(14, self.theme()),
-                        )
-                        .map(Message::Link),
-                    );
-                } else {
-                    card = card.push(
-                        widget::text_editor(&bubble.editor)
-                            .on_action(move |action| Message::BubbleEdit(index, action))
-                            .height(Length::Shrink)
-                            .size(13)
-                            .padding(0)
-                            .style(theme::editor),
-                    );
-                }
+                let body = widget::text_editor(&bubble.editor)
+                    .highlight_with::<reply::Highlight>(bubble.styles.clone(), reply::format)
+                    .on_action(move |action| Message::BubbleEdit(index, action))
+                    .height(Length::Shrink)
+                    .size(14)
+                    .padding(0)
+                    .style(theme::editor);
+                card = card.push(mouse_area(body).on_release(Message::ReleaseLink(index)));
                 let copy = button(icons::view(Icon::Copy).width(14).height(14))
                     .padding([2, 6])
                     .style(theme::quiet)
@@ -622,20 +610,7 @@ impl App {
                         .padding([16, 20])
                         .width(Length::Fill)
                         .style(theme::panel),
-                    row![
-                        Space::new().width(Length::Fill),
-                        bubble.formatted.as_ref().map(|_| button(
-                            text(if bubble.selecting {
-                                "Preview"
-                            } else {
-                                "Select text"
-                            })
-                            .size(12)
-                        )
-                        .style(theme::quiet)
-                        .on_press(Message::ToggleSelection(index))),
-                        copy
-                    ],
+                    row![Space::new().width(Length::Fill), copy],
                 ]
                 .spacing(4);
                 feed = feed.push(self.bubble_context(index, bubble_body));

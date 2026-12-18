@@ -66,10 +66,10 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
                     "data:image/png;base64," + base64.b64encode(selected.read_bytes()).decode()
                 )
                 app.click(500, 747)
-                app.type("Follow up")
+                app.type("Hello again")
                 app.key("Return")
                 wait_for(lambda: sql("SELECT state FROM runs") == [("completed",), ("completed",)])
-                assert requests[-1]["messages"][-1]["content"] == "Follow up"
+                assert requests[-1]["messages"][-1]["content"] == "Hello again"
                 assert all(isinstance(msg["content"], str) for msg in requests[-1]["messages"])
                 assert "base64," not in str(sql("SELECT content FROM messages"))
                 print("PASS image attachments: native picker, image-only send, exact image bytes, turn-scoped upload")

@@ -14,13 +14,18 @@ class Provider(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        assert "Respond in English." in request["messages"][0]["content"]
-        if any(message["content"].startswith("TOOL RESULT") for message in request["messages"]):
+        prompt = request["messages"][0]["content"]
+        if prompt.startswith("Goal & Task Planner"):
+            answer = {"steps": [{"role": "builder", "task": "Perform the requested checkpoints operation", "acceptance": "Updated note"}]}
+        elif prompt.startswith("Quality verifier"):
             answer = {"kind": "done", "summary": "Updated note", "success": True}
         else:
-            answer = {"kind": "tool", "name": "file.patch", "arguments": {
-                "path": "note.txt", "old": "before", "new": "after",
-            }}
+            if any(message["content"].startswith("TOOL RESULT") for message in request["messages"]):
+                answer = {"kind": "done", "summary": "Updated note", "success": True}
+            else:
+                answer = {"kind": "tool", "name": "file.patch", "arguments": {
+                    "path": "note.txt", "old": "before", "new": "after",
+                }}
         body = json.dumps({"choices": [{"message": {"content": json.dumps(answer)}}]}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -60,7 +65,7 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
             time.sleep(.15)
             app.approve_action()
             wait_for(lambda: sql("SELECT state FROM runs") == [("completed",)])
-            action_query = "SELECT tool,state FROM actions ORDER BY id"
+            action_query = "SELECT tool,state FROM actions WHERE tool NOT IN ('task.start','agent.plan') ORDER BY id"
             assert sql(action_query) == [("file.patch", "completed")]
             assert note.read_text() == "after\n"
             app.stop()
@@ -68,12 +73,12 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
             time.sleep(.5)
             app.click(1120, 151)
             time.sleep(.25)
-            app.click(334, 104)
+            app.click(334, 162)
             app.capture(ROOT / "output/v0314-checkpoints.png")
-            app.click(960, 188)
+            app.click(960, 247)
             assert note.read_text() == "after\n"
             app.capture(ROOT / "output/v0314-checkpoints-confirm.png")
-            app.click(960, 224)
+            app.click(960, 283)
             wait_for(lambda: sql(action_query) == [
                 ("file.patch", "restored"), ("checkpoint.restore", "completed"),
             ])

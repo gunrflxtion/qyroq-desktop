@@ -30,7 +30,7 @@ with Desktop() as app:
     app.start()
     app.click(1130, 221)
     time.sleep(.35)
-    app.click(300, 135)
+    app.click(300, 235)
     run('test -t 0 && test -t 1 && printf "%s" "$$" > pid && stty size > initial')
     wait_for(lambda: (workspace / "initial").is_file() and (workspace / "initial").stat().st_size > 0)
     rows, cols = map(int, (workspace / "initial").read_text().split())

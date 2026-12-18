@@ -521,31 +521,23 @@ impl App {
                     }
                 }
             }
-            Message::ToggleSelection(index) => {
-                if let Some(bubble) = self.bubbles.get_mut(index) {
-                    bubble.selecting = !bubble.selecting;
+            Message::ReleaseLink(index) => {
+                if let Some(uri) = self
+                    .bubbles
+                    .get_mut(index)
+                    .and_then(|b| b.pressed_link.take())
+                {
+                    return self.update(Message::Link(uri));
                 }
             }
-            Message::CopyBubbleSelection(index) => {
+            Message::CopyBubbleSelection(index) | Message::CopyBubble(index) => {
                 self.bubble_menu = None;
-                if let Some(bubble) = self.bubbles.get_mut(index) {
+                if let Some(bubble) = self.bubbles.get(index) {
                     return iced::clipboard::write(
                         bubble
                             .editor
                             .selection()
-                            .filter(|_| bubble.selecting)
-                            .unwrap_or_else(|| bubble.raw.clone()),
-                    );
-                }
-            }
-            Message::CopyBubble(index) => {
-                self.bubble_menu = None;
-                if let Some(bubble) = self.bubbles.get_mut(index) {
-                    return iced::clipboard::write(
-                        bubble
-                            .editor
-                            .selection()
-                            .filter(|_| bubble.selecting)
+                            .filter(|s| !s.is_empty())
                             .unwrap_or_else(|| bubble.raw.clone()),
                     );
                 }
@@ -560,10 +552,14 @@ impl App {
                 if !action.is_edit()
                     && let Some(bubble) = self.bubbles.get_mut(index)
                 {
-                    if matches!(action, text_editor::Action::SelectAll) {
-                        bubble.selecting = true;
-                    }
+                    let clicked = matches!(action, text_editor::Action::Click(_));
                     bubble.editor.perform(action);
+                    bubble.pressed_link = if clicked {
+                        let pos = bubble.editor.cursor().position;
+                        reply::link(&bubble.styles, pos.line, pos.column)
+                    } else {
+                        None
+                    };
                 }
             }
             Message::Send => {
@@ -1305,7 +1301,8 @@ impl App {
         } else {
             self.editor.text().trim().to_owned()
         };
-        if prompt.is_empty() {
+        let no_caption = prompt.is_empty();
+        if no_caption {
             if self.attachments.is_empty() {
                 return Task::none();
             }
@@ -1472,6 +1469,12 @@ impl App {
         if resume.is_none() {
             self.editor = text_editor::Content::new();
         }
+        let image_chat = resume.is_none()
+            && images.len() == self.attachments.len()
+            && !images.is_empty()
+            && (no_caption || prompt.starts_with("/chat "));
+        let chat = chat || image_chat;
+        let hybrid = hybrid.filter(|_| !image_chat);
         self.attachments.clear();
         self.route = Route::Chat;
         self.model_popup = false;

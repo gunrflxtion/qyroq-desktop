@@ -211,6 +211,10 @@ try:
         assert sql("SELECT value FROM settings WHERE key='current_session'") == session
         assert sql('SELECT count(*) FROM sessions') == sessions
         assert sql('SELECT count(*) FROM messages')[0][0] == 6
+        submit('Makasih ya')
+        wait_for(completed)
+        assert 'conversation-only mode' in requests[-1][1]['messages'][0]['content']
+        assert sql("SELECT count(*) FROM actions WHERE tool='task.start'") == [(1,)]
         desktop.click(1253, 65)
         desktop.click(880,802)
         time.sleep(.1)

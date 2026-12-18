@@ -94,7 +94,7 @@ class Desktop:
                 for col in range(width - 325, 390, -4):
                     if all(image.getpixel((x + col - offset, y + row)) == color
                            for offset in (0, 8, 16, 24)):
-                        return col + (100 if always else -10 if allow else -124), row
+                        return col + (100 if always else -10 if allow else -206), row
             return None
 
         self.click(*wait_for(find_button))

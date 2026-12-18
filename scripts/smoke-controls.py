@@ -19,7 +19,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         requests.append((self.path, payload))
         last = payload['messages'][-1]['content']
-        if last.startswith(('TOOL RESULT', 'Read Only:')):
+        system = payload['messages'][0]['content']
+        if system.startswith('Goal & Task Planner'):
+            decision = {'steps': [{'role': 'builder', 'task': 'Write approved.txt', 'acceptance': 'Write verified'}]}
+        elif system.startswith('Quality verifier'):
+            decision = {'kind': 'done', 'summary': 'Access policy checked', 'success': True}
+        elif last.startswith(('TOOL RESULT', 'Read Only:')):
             decision = {'kind': 'done', 'summary': 'Access policy checked', 'success': True}
         else:
             decision = {'kind': 'tool', 'name': 'file.write', 'arguments': {'path': str(target), 'content': 'user-approved'}}
@@ -86,9 +91,11 @@ try:
             d.key('Escape')
             access('ReadOnly', 763)
             send()
-            complete()
+            d.approve_action()
+            wait_for(lambda: sql("SELECT state FROM runs") == [("failed",)])
             assert not target.exists()
             assert sql("SELECT count(*) FROM actions WHERE state='denied'") == [(1,)]
+            target = workspace / 'ask-approved.txt'
             access('Ask', 735)
             send()
             time.sleep(.8)
@@ -111,7 +118,8 @@ try:
             d.click(994, 191)
             d.click(1130, 221)
             time.sleep(.2)
-            field(500, 630, "printf 'terminal-native-ok' > terminal-proof.txt; cat terminal-proof.txt")
+            d.click(500, 310)
+            d.type("printf 'terminal-native-ok' > terminal-proof.txt; cat terminal-proof.txt")
             d.key('Return')
             wait_for(lambda: (workspace / 'terminal-proof.txt').exists())
             assert (workspace / 'terminal-proof.txt').read_text() == 'terminal-native-ok'

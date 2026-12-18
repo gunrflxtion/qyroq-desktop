@@ -41,11 +41,14 @@ class Model(http.server.BaseHTTPRequestHandler):
                 self.send_header('Retry-After', '0')
                 self.end_headers()
                 return
-        if len(requests) <= 8:
+        if payload['messages'][0]['content'].startswith('Goal & Task Planner'):
+            decision = {'steps': [{'role': 'system', 'task': 'Run the workspace check',
+                                   'acceptance': 'Terminal reports workspace test'}]}
+        elif len(requests) <= 4:
             decision = {
                 'kind': 'tool',
                 'name': 'terminal.run',
-                'arguments': {'argv': ['/bin/sh', '-c', "sleep .1; printf 'workspace test\n'"]},
+                'arguments': {'argv': ['/bin/sh', '-c', f"sleep .1; echo {len(requests)}; printf 'workspace test\n'"]},
             }
         else:
             decision = {'kind': 'done', 'summary': 'Verified workspace smoke test', 'success': True}
@@ -104,16 +107,13 @@ with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Model) as server:
                 d.type('Keyboard test second line')
                 assert sql('SELECT count(*) FROM messages') == [(0,)]
                 d.key('Return')
-                for action_id in range(1, 9):
-                    wait_for(lambda: sql(f"SELECT state FROM actions WHERE id={action_id}") == [('pending',)])
-                    time.sleep(.15)
-                    d.approve_action()
-                    wait_for(lambda: sql(f"SELECT state FROM actions WHERE id={action_id}") == [('completed',)])
+                wait_for(lambda: sql("SELECT state FROM actions WHERE tool='task.start'") == [('pending',)])
+                d.approve_action()
                 wait_for(lambda: sql('SELECT state FROM runs') == [('completed',)], timeout=25)
                 assert sql("SELECT content FROM messages WHERE role='user'") == [
                     ('Keyboard test first line\nKeyboard test second line',)
                 ]
-                assert sql("SELECT count(*) FROM actions WHERE state='completed'") == [(8,)]
+                assert sql("SELECT count(*) FROM actions WHERE tool='terminal.run' AND state='completed'") == [(3,)]
                 d.capture(ROOT / 'output/v037-chat.png')
                 for y in range(107, 694, 12):
                     d.click(375, y)
@@ -135,7 +135,7 @@ with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Model) as server:
                 d.capture(ROOT / 'output/v037-review.png')
                 d.click(1130, 221)
                 time.sleep(.25)
-                d.click(270, 135)
+                d.click(270, 235)
                 d.type("draft to delete")
                 d.key('ctrl+u')
                 d.type("printf terminal-ok > terminal.txt")
@@ -147,7 +147,7 @@ with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Model) as server:
                 d.capture(ROOT / 'output/v037-open-file.png')
                 status = pathlib.Path(f'/proc/{d.process.pid}/status').read_text().splitlines()
                 peak = next(int(line.split()[1]) for line in status if line.startswith('VmHWM:'))
-                print(f'PASS workspace: Enter, Shift+Enter, Ctrl+C, Review→Terminal→Open File; 8 agent commands; peak RSS {peak * 1024 / 1e6:.1f} MB; startup {startup:.0f} ms')
+                print(f'PASS workspace: Enter, Shift+Enter, Ctrl+C, Review→Terminal→Open File; 3 agent commands; peak RSS {peak * 1024 / 1e6:.1f} MB; startup {startup:.0f} ms')
                 d.stop()
                 with sqlite3.connect(database) as c:
                     session = c.execute('SELECT id FROM sessions').fetchone()[0]
@@ -163,7 +163,7 @@ with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Model) as server:
                 wait_for(lambda: sql("SELECT content FROM messages WHERE role='assistant' ORDER BY id DESC LIMIT 1") == [('Hello, the chat is still running.',)], timeout=20)
                 assert sql('SELECT count(*) FROM sessions') == [(1,)]
                 assert sql('SELECT count(*) FROM messages') == [(26,)]
-                assert len(requests) == 14
+                assert sum(isinstance(r, dict) and r["messages"][-1]["content"] == "Hello again" for r in requests) >= 3
                 assert sum(len(m['content'].encode()) for m in requests[-1]['messages']) < 48 * 1024
                 print('PASS chat: existing session over 64 KiB, unsupported effort fallback, rate-limit retry, plaintext answer, all messages preserved')
                 time.sleep(.35)

@@ -4,6 +4,7 @@ mod cloud;
 mod dialogs;
 mod extensions;
 mod profiles;
+mod reply;
 mod servers;
 mod terminal;
 mod tools;
@@ -264,7 +265,7 @@ pub enum Message {
     SwitchTab(ToolTab),
     CloseTab(ToolTab),
     Dismiss,
-    ToggleSelection(usize),
+    ReleaseLink(usize),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolTab {
@@ -312,8 +313,8 @@ struct Bubble {
     reasoning: String,
     expanded: bool,
     files: Vec<String>,
-    formatted: Option<markdown::Content>,
-    selecting: bool,
+    styles: reply::Styles,
+    pressed_link: Option<String>,
 }
 impl Bubble {
     fn new(message: ChatMessage) -> Self {
@@ -339,12 +340,15 @@ impl Bubble {
         } else {
             content
         };
+        let reply = (message.role == "assistant").then(|| reply::Reply::render(content));
+        let editor =
+            text_editor::Content::with_text(reply.as_ref().map_or(content, |r| r.text.as_str()));
         Self {
             files,
-            formatted: (message.role == "assistant").then(|| markdown::Content::parse(content)),
-            selecting: message.role != "assistant",
+            styles: reply.map(|r| r.lines).unwrap_or_default().into(),
+            pressed_link: None,
             role: message.role,
-            editor: text_editor::Content::with_text(content),
+            editor,
             raw: content.to_owned(),
             reasoning: reasoning.into(),
             expanded: false,
@@ -1419,15 +1423,11 @@ mod tests {
             role: "assistant".into(),
             content: report.into(),
         });
-        assert!(!bubble.selecting);
-        let items = bubble.formatted.as_ref().unwrap().items();
-        assert!(matches!(items, [
-            markdown::Item::Paragraph(_),
-            markdown::Item::List { bullets: first, .. },
-            markdown::Item::Paragraph(_),
-            markdown::Item::List { bullets: second, .. },
-        ] if first.len() == 2 && second.len() == 1));
-        assert_eq!(bubble.editor.text(), report);
+        assert_eq!(
+            bubble.editor.text(),
+            "Downloads:\n• window.zip\n• notes.txt\n\nPictures\\Screenshots:\n• screenshot.png"
+        );
+        assert_eq!(bubble.raw, report);
     }
 
     #[test]
@@ -1436,9 +1436,8 @@ mod tests {
             role: "assistant".into(),
             content: "Hello **world**".into(),
         });
-        assert!(!agent.selecting);
         assert_eq!(agent.raw, "Hello **world**");
-        assert_eq!(agent.editor.text(), "Hello **world**");
+        assert_eq!(agent.editor.text(), "Hello world");
         let user = Bubble::new(ChatMessage {
             role: "user".into(),
             content: "hi there".into(),
@@ -1446,7 +1445,6 @@ mod tests {
         let attached=Bubble::new(ChatMessage{role:"user".into(),content:"Analyze\n<attached-file id=0 kind=zip>Use attachment.read with id 0.</attached-file> \"test.zip · ZIP · 12 bytes\"".into()});
         assert_eq!(attached.raw, "Analyze");
         assert_eq!(attached.files, ["test.zip · ZIP · 12 bytes"]);
-        assert!(user.selecting);
         assert_eq!(user.raw, "hi there");
         assert_eq!(user.editor.text(), "hi there");
         let with_reasoning = Bubble::new(ChatMessage {
